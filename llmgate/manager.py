@@ -192,6 +192,8 @@ class Manager:
                "--alias", m.name, "--no-webui", "--metrics"]
         if m.mmproj:
             cmd += ["--mmproj", str(m.mmproj)]
+        if m.draft:
+            cmd += ["--spec-draft-model", str(m.draft)]
         return cmd + m.args
 
     async def _load(self, m: ModelConfig) -> Runner:
@@ -226,7 +228,23 @@ class Manager:
         r.idle.set()
         self.set_keep_alive(r, "default")
         log.info("loaded %s in %.1f s (port %d, pid %d)", m.name, r.load_seconds, port, r.proc.pid)
+        await self._check_fit(r)
         return r
+
+    async def _check_fit(self, r: Runner):
+        """Warn when llama-server's memory fit left part of the weights in system RAM: everything still
+        works, but several times slower, and that should never be silent."""
+        if self.free_mb is not gpu_free_mb:          # tests: no real GPU
+            return
+        on_gpu = (await gpu_mem_by_pid()).get(r.proc.pid)
+        try:
+            weights = sum(p.stat().st_size for p in (r.cfg.gguf, r.cfg.mmproj, r.cfg.draft) if p) // 2**20
+        except OSError:
+            return
+        if on_gpu is not None and on_gpu < weights:
+            log.warning("%s is only partly on the GPU (%d MiB on the GPU, weights %d MiB): the rest runs from "
+                        "system RAM on the CPU. Free VRAM at load was too low, or -c/-np ask for too much.",
+                        r.cfg.name, on_gpu, weights)
 
     async def _pipe_log(self, r: Runner):
         tag = r.cfg.name

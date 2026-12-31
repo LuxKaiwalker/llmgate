@@ -24,11 +24,17 @@ load_timeout = 600
 [models."gemma4:12b"]
 gguf = "gemma4-12b.a.gguf"
 mmproj = "gemma4-12b.b.gguf"
+draft = "gemma4-12b.mtp.gguf"          # Gemma 4's MTP draft head, as Ollama runs it (draft_num_predict 3)
 capabilities = ["completion", "vision", "audio", "tools", "thinking"]
 defaults = { temperature = 1.0, top_k = 64, top_p = 0.95 }
-think_default = false
-vram_mb = 8200
-args = ["-c", "16384", "-np", "4", "-kvu", "-fa", "on", "-cram", "512", "--reasoning-format", "deepseek"]
+think_default = true            # Ollama thinks when a request sends no "think" (A/B 1 Jan: membase-style requests got thinking)
+vram_mb = 9000
+# One slot, like Ollama: Gemma 4's sliding-window KV cache is per slot (~320 KiB/token over 40 layers),
+# so 4 slots did not fit next to the desktop and llama-server's fit moved layers to the CPU (4x slower).
+# -cram 0: a saved prompt state is 0.5-1.2 GB here (it includes the SWA cache), and RAM is short.
+args = ["-c", "8192", "-np", "1", "-fa", "on", "-b", "512", "-ub", "512", "-cram", "0",
+        "--reasoning-format", "deepseek",
+        "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-backend-sampling"]
 details = { family = "gemma4", families = ["gemma4"], parameter_size = "11.9B", quantization_level = "Q4_K_M", context_length = 262144, embedding_length = 3840, digest = "6114515d63c1" }
 
 [models."nomic-embed-text"]

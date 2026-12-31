@@ -13,6 +13,7 @@ class ModelConfig:
     gguf: pathlib.Path
     kind: str = "chat"                 # chat | embed
     mmproj: pathlib.Path | None = None
+    draft: pathlib.Path | None = None  # draft model for speculative decoding (e.g. Gemma 4's MTP head)
     aliases: list[str] = field(default_factory=list)
     args: list[str] = field(default_factory=list)       # extra llama-server arguments
     defaults: dict = field(default_factory=dict)         # sampling defaults (Ollama's model "parameters")
@@ -29,7 +30,7 @@ class Config:
     listen_port: int = 11434
     llama_server: str = "llama-server"
     port_base: int = 11500
-    default_keep_alive: float = 300.0  # seconds; Ollama's default (5m)
+    default_keep_alive: float | None = 300.0  # seconds; Ollama's default (5m); None = keep loaded
     load_timeout: float = 600.0
     log_requests: bool = True
     models: dict[str, ModelConfig] = field(default_factory=dict)
@@ -77,18 +78,19 @@ def load(path: str | pathlib.Path) -> Config:
         listen_port=int(g.get("port", 11434)),
         llama_server=g.get("llama_server", "llama-server"),
         port_base=int(g.get("port_base", 11500)),
-        default_keep_alive=parse_duration(g.get("keep_alive", "5m")) or 300.0,
+        default_keep_alive=parse_duration(g.get("keep_alive", "5m")),
         load_timeout=float(g.get("load_timeout", 600)),
         log_requests=bool(g.get("log_requests", True)),
     )
     for name, m in raw.get("models", {}).items():
         cname = canonical(name)
-        mm = m.get("mmproj")
+        mm, dr = m.get("mmproj"), m.get("draft")
         cfg.models[cname] = ModelConfig(
             name=cname,
             gguf=(models_dir / m["gguf"]).expanduser(),
             kind=m.get("kind", "chat"),
             mmproj=(models_dir / mm).expanduser() if mm else None,
+            draft=(models_dir / dr).expanduser() if dr else None,
             aliases=[canonical(a) for a in m.get("aliases", [])],
             args=[str(a) for a in m.get("args", [])],
             defaults=dict(m.get("defaults", {})),

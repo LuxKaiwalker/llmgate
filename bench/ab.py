@@ -310,6 +310,7 @@ def main():
     ap.add_argument("--generate-system", type=pathlib.Path, help="Python file whose SYSTEM is the json-generate system prompt")
     ap.add_argument("--lock", type=pathlib.Path, help="flock this file while on the GPU (shared with the other GPU jobs)")
     ap.add_argument("--cases", type=int, default=12)
+    ap.add_argument("--ignore-quiet-hours", action="store_true", help="the owner has lifted quiet hours")
     ap.add_argument("--out", required=True)
     ap.add_argument("--only", choices=["a", "b"], help="run one side only")
     args = ap.parse_args()
@@ -318,7 +319,7 @@ def main():
         print(f"{dt.datetime.now():%H:%M:%S} {msg}", flush=True)
 
     hour = dt.datetime.now().hour
-    if hour >= 22 or hour < 7:
+    if (hour >= 22 or hour < 7) and not args.ignore_quiet_hours:
         sys.exit("quiet hours (22:00-07:00): not running")
     lock = None
     if args.lock:
