@@ -1,0 +1,101 @@
+"""Gateway configuration: one TOML file, the models this machine serves and how llama-server runs them."""
+from __future__ import annotations
+
+import pathlib
+import re
+import tomllib
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ModelConfig:
+    name: str                          # Ollama-style name clients send ("gemma4:12b", "nomic-embed-text:latest")
+    gguf: pathlib.Path
+    kind: str = "chat"                 # chat | embed
+    mmproj: pathlib.Path | None = None
+    aliases: list[str] = field(default_factory=list)
+    args: list[str] = field(default_factory=list)       # extra llama-server arguments
+    defaults: dict = field(default_factory=dict)         # sampling defaults (Ollama's model "parameters")
+    capabilities: list[str] = field(default_factory=list)
+    vram_mb: int = 0                   # expected VRAM when fully offloaded (for eviction decisions)
+    think_default: bool | None = None  # chat_template_kwargs.enable_thinking when a request sends no "think"
+    system: str | None = None          # default system prompt (Ollama Modelfile SYSTEM), used when none is sent
+    details: dict = field(default_factory=dict)          # /api/tags "details" (family, parameter_size, ...)
+
+
+@dataclass
+class Config:
+    listen_host: str = "127.0.0.1"
+    listen_port: int = 11434
+    llama_server: str = "llama-server"
+    port_base: int = 11500
+    default_keep_alive: float = 300.0  # seconds; Ollama's default (5m)
+    load_timeout: float = 600.0
+    log_requests: bool = True
+    models: dict[str, ModelConfig] = field(default_factory=dict)
+
+    def resolve(self, name: str | None) -> ModelConfig | None:
+        """Ollama name rules: "x" means "x:latest"; aliases also match."""
+        if not name:
+            return None
+        n = canonical(name)
+        for m in self.models.values():
+            if n == m.name or n in m.aliases:
+                return m
+        return None
+
+
+def canonical(name: str) -> str:
+    name = name.strip()
+    return name if ":" in name.split("/")[-1] else name + ":latest"
+
+
+_DUR = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*$")
+
+
+def parse_duration(v) -> float | None:
+    """Ollama keep_alive: number = seconds; "5m", "1h", "30s", "0"; negative = forever (None = keep forever)."""
+    if v is None or v == "":
+        raise ValueError("empty duration")
+    if isinstance(v, (int, float)):
+        secs = float(v)
+    else:
+        m = _DUR.match(str(v))
+        if not m:
+            raise ValueError(f"bad duration {v!r}")
+        secs = float(m.group(1)) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600, None: 1}[m.group(2)]
+    return None if secs < 0 else secs
+
+
+def load(path: str | pathlib.Path) -> Config:
+    path = pathlib.Path(path)
+    raw = tomllib.loads(path.read_text())
+    g = raw.get("gateway", {})
+    models_dir = pathlib.Path(g.get("models_dir", path.parent)).expanduser()
+    cfg = Config(
+        listen_host=g.get("host", "127.0.0.1"),
+        listen_port=int(g.get("port", 11434)),
+        llama_server=g.get("llama_server", "llama-server"),
+        port_base=int(g.get("port_base", 11500)),
+        default_keep_alive=parse_duration(g.get("keep_alive", "5m")) or 300.0,
+        load_timeout=float(g.get("load_timeout", 600)),
+        log_requests=bool(g.get("log_requests", True)),
+    )
+    for name, m in raw.get("models", {}).items():
+        cname = canonical(name)
+        mm = m.get("mmproj")
+        cfg.models[cname] = ModelConfig(
+            name=cname,
+            gguf=(models_dir / m["gguf"]).expanduser(),
+            kind=m.get("kind", "chat"),
+            mmproj=(models_dir / mm).expanduser() if mm else None,
+            aliases=[canonical(a) for a in m.get("aliases", [])],
+            args=[str(a) for a in m.get("args", [])],
+            defaults=dict(m.get("defaults", {})),
+            capabilities=list(m.get("capabilities", ["embedding"] if m.get("kind") == "embed" else ["completion"])),
+            vram_mb=int(m.get("vram_mb", 0)),
+            think_default=m.get("think_default"),
+            system=m.get("system"),
+            details=dict(m.get("details", {})),
+        )
+    return cfg

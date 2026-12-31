@@ -1,0 +1,85 @@
+# llmgate
+
+An Ollama-compatible gateway over llama.cpp's `llama-server`, with a llama.cpp build pinned and
+tuned for one machine: an RTX 2080 Ti (11 GB, Turing, sm_75), a Ryzen 7 3800X (Zen 2, AVX2) and
+32 GB of DDR4, running NixOS.
+
+The point is control without breaking anything. Ollama runs llama.cpp underneath, but it does not
+expose the parts of it that matter most on an 11 GB card: per-layer MoE expert offload
+(`--n-cpu-moe`), one KV pool shared by parallel slots, speculative decoding, and the choice of
+flash-attention path and KV-cache type. Running `llama-server` directly gives all of that, but every
+client on this machine speaks Ollama's API, and some depend on how Ollama's scheduler behaves (a
+GPU job that waits for the language model to leave VRAM after five idle minutes). llmgate keeps
+that contract exactly, so no client changes:
+
+- the same port (11434), the same model names (`gemma4:12b`, `nomic-embed-text`, ...), the same
+  `/api/tags` capabilities, sampling defaults and system prompts as the Ollama models it replaces;
+- the same weights: the GGUF files are Ollama's own blobs, copied and checksummed
+  (`bin/import-ollama-models`), so any difference in output is the engine, not the file;
+- Ollama's scheduling: a model loads on its first request and unloads after `keep_alive` idle
+  (default 5 min, the latest request's value wins, `0` unloads right after, negative keeps it);
+  idle models are evicted least-recently-used to make room; a model with requests in flight is never
+  unloaded; and GPU memory held by any other process is never touched (what does not fit is left to
+  llama-server's memory fit, which keeps the rest in system RAM, as Ollama does).
+
+## What it translates
+
+| Ollama API | goes to llama-server |
+|---|---|
+| `POST /api/chat` (stream or not, `format: "json"` or a JSON schema, `think`, images, tools) | `/v1/chat/completions` with `response_format`, `chat_template_kwargs`, image parts |
+| `POST /api/generate` (system + prompt, images, `format`; `raw` and `suffix`) | as a chat, or `/completion` and `/infill` |
+| empty prompt; `keep_alive: 0` | load; unload |
+| `POST /api/embed` (normalised; `dimensions`; inputs over the context truncated by tokens unless `truncate: false`) | `/v1/embeddings`, `/tokenize`, `/detokenize` |
+| `POST /api/embeddings` (legacy, unnormalised) | `/embedding` |
+| `GET /api/tags`, `/api/ps`, `/api/version`, `POST /api/show`, `GET /` | answered by the gateway |
+| `/v1/*` (OpenAI API) | passed through to the model's server, with the model's sampling defaults |
+| `pull`, `push`, `create`, `copy`, `delete` | 501: models come from the config file |
+
+Sampling options merge as Ollama's defaults, then the model's defaults, then the request's
+`options`. Streaming is converted from server-sent events to Ollama's NDJSON, with Ollama's
+timing fields (`prompt_eval_count`, `eval_duration`, ...) filled from llama-server's timings.
+`GET /gateway/status` shows what is loaded, on which port and pid, and when it expires.
+
+## The llama.cpp build
+
+`nix/llama-cpp.nix` overrides nixpkgs' `llama-cpp` (CUDA on) to an upstream build tag, compiled for
+this hardware only:
+
+- `CMAKE_CUDA_ARCHITECTURES=75`: Turing only, no PTX to JIT at load;
+- `GGML_CUDA_FA_ALL_QUANTS=ON`: flash-attention kernels for every K/V cache type, so quantised KV
+  caches keep the fast path;
+- `GGML_NATIVE=OFF` with AVX/AVX2/FMA/F16C/BMI2 on, AVX-512 off, and `-march=znver2`: a
+  reproducible build that still targets Zen 2 exactly;
+- no web UI (the gateway is the only client), which also drops the npm build.
+
+nixpkgs is pinned to the same revision as the running system, so CUDA matches the driver.
+
+## Configuration
+
+One TOML file (`config/llmgate.toml` is this machine's): gateway settings, then one table per
+model with its GGUF (and vision projector), `llama-server` arguments, sampling defaults, system
+prompt, capabilities, the VRAM it needs, and the `details` that `/api/tags` and `/api/show` report.
+Each model gets its own `llama-server` process on its own port (`port_base` + n).
+
+## Running
+
+```sh
+nix build .#llmgate            # the gateway plus the pinned llama-server, as one wrapper
+result/bin/llmgate --config config/llmgate.toml [--port 11435]
+
+nix develop .#test -c python -m pytest -q tests   # gateway tests against a fake llama-server; no GPU
+```
+
+On the machine it runs as a systemd service, with Ollama kept on another port as the rollback.
+
+## Status
+
+The gateway and its tests are done (14 tests, against a stand-in llama-server that echoes what it
+receives). Not done yet: the A/B comparison against Ollama on the real models (`bench/ab.py`:
+real client requests replayed greedily on both sides, schema validity, embedding cosine against
+the vectors Ollama produced, vision, prompt and decode speed, four concurrent requests), and the
+switch-over. Results will be committed under `bench/` with the date.
+
+## Licence
+
+MIT

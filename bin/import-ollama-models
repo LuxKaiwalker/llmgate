@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# One-off, run as root: copy Ollama's GGUF blobs (the exact weights the clients use today) into
+# llmgate's model directory, owned by the user, and verify each against its sha256 digest.
+# Ollama's store stays untouched (it remains the rollback).
+#   sudo bin/import-ollama-models /home/vincent/srv/data/llmgate/models vincent
+set -euo pipefail
+dest=${1:?dest dir}; owner=${2:?owner}
+blobs=/var/lib/private/ollama/models/blobs
+install -d -o "$owner" -g users -m 0755 "$dest"
+while read -r digest name; do
+  [ -z "$digest" ] && continue
+  out="$dest/$name"
+  if [ -f "$out" ] && [ "$(sha256sum "$out" | cut -d' ' -f1)" = "$digest" ]; then echo "ok (already) $name"; continue; fi
+  install -o "$owner" -g users -m 0444 "$blobs/sha256-$digest" "$out.part"
+  got=$(sha256sum "$out.part" | cut -d' ' -f1)
+  [ "$got" = "$digest" ] || { echo "MISMATCH $name: $got" >&2; rm -f "$out.part"; exit 1; }
+  mv "$out.part" "$out"; echo "copied $name ($(du -h "$out" | cut -f1))"
+done <<'LIST'
+bb722270d54346adc198f213851dbe0207e87c3ecf2a0aff4d92262726215391 gemma4-12b.a.gguf
+0cb0cd0a5c499d92942caa22fe5abb98f6e8874868d590e2b094ece4ac8e6d28 gemma4-12b.b.gguf
+970aa74c0a90ef7482477cf803618e776e173c007bf957f635f1015bfcfef0e6 nomic-embed-text-f16.gguf
+2049f5674b1e92b4464e5729975c9689fcfbf0b0e4443ccf10b5339f370f9a54 qwen2.5-14b-instruct-q4_K_M.gguf
+2bada8a7450677000f678be90653b85d364de7db25eb5ea54136ada5f3933730 qwen2.5-7b-instruct-q4_K_M.gguf
+29d8c98fa6b098e200069bfb88b9508dc3e85586d20cba59f8dda9a808165104 qwen2.5-coder-1.5b-q4_K_M.gguf
+LIST

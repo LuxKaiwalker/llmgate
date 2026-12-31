@@ -1,0 +1,287 @@
+"""llama-server processes: load on demand, unload after keep_alive, make room on the GPU.
+
+Behaves like Ollama's scheduler, because the other tools on this machine rely on it (a TTS job waits
+for the GPU to empty, so the model has to leave VRAM on its own once idle):
+
+- a model is loaded on its first request and stays until it has been idle for keep_alive
+  (default 5 min; the latest request's keep_alive wins; 0 = unload right after; negative = never);
+- to load a model that does not fit in free VRAM, idle models of ours are unloaded first (least
+  recently used first), busy ones are waited for; memory held by other processes is never touched,
+  llama-server's memory fit then keeps part of the model in system RAM, as Ollama did;
+- the gateway never unloads a model that has requests in flight.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+import time
+from dataclasses import dataclass, field
+
+import aiohttp
+
+from .config import Config, ModelConfig
+
+log = logging.getLogger("llmgate.manager")
+
+VRAM_MARGIN_MB = 300
+
+
+class LoadError(RuntimeError):
+    pass
+
+
+@dataclass
+class Runner:
+    cfg: ModelConfig
+    port: int
+    proc: asyncio.subprocess.Process | None = None
+    ready: bool = False
+    in_flight: int = 0
+    expires_at: float | None = None           # monotonic; None while busy or when kept forever
+    keep_forever: bool = False
+    last_used: float = field(default_factory=time.monotonic)
+    loaded_at: float = 0.0
+    load_seconds: float = 0.0
+    idle: asyncio.Event = field(default_factory=asyncio.Event)
+    log_task: asyncio.Task | None = None
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+
+async def _run(*cmd: str, timeout: float = 5.0) -> str | None:
+    try:
+        p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(p.communicate(), timeout)
+        return out.decode() if p.returncode == 0 else None
+    except (OSError, asyncio.TimeoutError):
+        return None
+
+
+async def gpu_free_mb() -> int | None:
+    out = await _run("nvidia-smi", "--id=0", "--query-gpu=memory.free", "--format=csv,noheader,nounits")
+    try:
+        return int(out.strip().splitlines()[0]) if out else None
+    except (ValueError, IndexError):
+        return None
+
+
+async def gpu_mem_by_pid() -> dict[int, int]:
+    out = await _run("nvidia-smi", "--id=0", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
+    res: dict[int, int] = {}
+    for line in (out or "").splitlines():
+        try:
+            pid, mb = line.split(",")
+            res[int(pid)] = int(mb)
+        except ValueError:
+            continue
+    return res
+
+
+class Manager:
+    def __init__(self, cfg: Config, *, free_mb=gpu_free_mb, session: aiohttp.ClientSession | None = None):
+        self.cfg = cfg
+        self.runners: dict[str, Runner] = {}
+        self.lock = asyncio.Lock()
+        self.free_mb = free_mb
+        self._session = session
+        self._reaper: asyncio.Task | None = None
+        self.ports = {m: cfg.port_base + i for i, m in enumerate(sorted(cfg.models))}
+
+    @property
+    def session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=10))
+        return self._session
+
+    async def start(self):
+        self._reaper = asyncio.create_task(self._reap_loop())
+
+    async def close(self):
+        if self._reaper:
+            self._reaper.cancel()
+        for r in list(self.runners.values()):
+            await self._stop(r, "gateway shutting down")
+        if self._session:
+            await self._session.close()
+
+    # ------------------------------------------------------------ the request path
+    @contextlib.asynccontextmanager
+    async def use(self, m: ModelConfig, keep_alive: float | None | str = "default"):
+        """Context: the model is loaded and counted busy; on exit its keep_alive starts."""
+        r = await self.ensure(m)
+        r.in_flight += 1
+        r.idle.clear()
+        r.expires_at = None
+        try:
+            yield r
+        finally:
+            r.in_flight -= 1
+            r.last_used = time.monotonic()
+            self.set_keep_alive(r, keep_alive)
+            if r.in_flight == 0:
+                r.idle.set()
+
+    def set_keep_alive(self, r: Runner, keep_alive):
+        ka = self.cfg.default_keep_alive if keep_alive == "default" else keep_alive
+        if ka is None:
+            r.keep_forever, r.expires_at = True, None
+        else:
+            r.keep_forever = False
+            r.expires_at = time.monotonic() + ka
+
+    async def ensure(self, m: ModelConfig) -> Runner:
+        r = self.runners.get(m.name)
+        if r and r.ready and r.alive:
+            return r
+        async with self.lock:
+            r = self.runners.get(m.name)
+            if r and r.ready and r.alive:
+                return r
+            if r:                                   # died: clean up and load again
+                await self._stop(r, "runner exited")
+            await self._make_room(m)
+            return await self._load(m)
+
+    async def unload(self, m: ModelConfig):
+        """keep_alive 0 with an empty prompt: unload now, once idle."""
+        r = self.runners.get(m.name)
+        if r:
+            if r.in_flight:
+                r.expires_at = time.monotonic()
+            else:
+                async with self.lock:
+                    await self._stop(r, "unload requested")
+
+    # ------------------------------------------------------------ loading
+    async def _make_room(self, m: ModelConfig):
+        need = m.vram_mb
+        if not need:
+            return
+        while True:
+            free = await self.free_mb()
+            if free is None or free >= need + VRAM_MARGIN_MB:
+                return
+            others = [r for r in self.runners.values() if r.cfg.name != m.name]
+            idle = sorted((r for r in others if r.in_flight == 0), key=lambda r: r.last_used)
+            if idle:
+                await self._stop(idle[0], f"making room for {m.name} ({free} MiB free, need {need})")
+                await asyncio.sleep(0.5)            # the driver frees the memory just after exit
+                continue
+            busy = [r for r in others if r.in_flight]
+            if busy:
+                log.info("waiting for %s to finish before loading %s", ", ".join(r.cfg.name for r in busy), m.name)
+                await asyncio.wait([asyncio.create_task(r.idle.wait()) for r in busy],
+                                   return_when=asyncio.FIRST_COMPLETED)
+                continue
+            log.info("loading %s with %d MiB free (need %d): memory held by other processes, "
+                     "llama-server fits what it can on the GPU", m.name, free, need)
+            return
+
+    def command(self, m: ModelConfig, port: int) -> list[str]:
+        cmd = [self.cfg.llama_server, "--host", "127.0.0.1", "--port", str(port), "-m", str(m.gguf),
+               "--alias", m.name, "--no-webui", "--metrics"]
+        if m.mmproj:
+            cmd += ["--mmproj", str(m.mmproj)]
+        return cmd + m.args
+
+    async def _load(self, m: ModelConfig) -> Runner:
+        port = self.ports[m.name]
+        r = Runner(cfg=m, port=port)
+        cmd = self.command(m, port)
+        log.info("loading %s: %s", m.name, " ".join(cmd))
+        t0 = time.monotonic()
+        r.proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True)
+        r.log_task = asyncio.create_task(self._pipe_log(r))
+        self.runners[m.name] = r
+        deadline = t0 + self.cfg.load_timeout
+        while True:
+            if not r.alive:
+                await self._stop(r, "exited while loading")
+                raise LoadError(f"llama-server for {m.name} exited while loading (code {r.proc.returncode})")
+            try:
+                async with self.session.get(f"{r.base}/health", timeout=aiohttp.ClientTimeout(total=2)) as resp:
+                    if resp.status == 200:
+                        break
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                pass
+            if time.monotonic() > deadline:
+                await self._stop(r, "load timeout")
+                raise LoadError(f"{m.name} did not become ready within {self.cfg.load_timeout:.0f} s")
+            await asyncio.sleep(0.25)
+        r.ready = True
+        r.loaded_at = time.monotonic()
+        r.load_seconds = r.loaded_at - t0
+        r.idle.set()
+        self.set_keep_alive(r, "default")
+        log.info("loaded %s in %.1f s (port %d, pid %d)", m.name, r.load_seconds, port, r.proc.pid)
+        return r
+
+    async def _pipe_log(self, r: Runner):
+        tag = r.cfg.name
+        assert r.proc and r.proc.stdout
+        async for line in r.proc.stdout:
+            s = line.decode(errors="replace").rstrip()
+            if s and not _noise(s):
+                logging.getLogger("llmgate.server." + tag).info("%s", s)
+
+    async def _stop(self, r: Runner, why: str):
+        if self.runners.get(r.cfg.name) is r:
+            del self.runners[r.cfg.name]
+        r.ready = False
+        if r.alive:
+            log.info("unloading %s: %s", r.cfg.name, why)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(r.proc.pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(r.proc.wait(), 15)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(r.proc.pid, signal.SIGKILL)
+                await r.proc.wait()
+        elif r.proc is not None:
+            log.warning("%s runner gone (exit %s): %s", r.cfg.name, r.proc.returncode, why)
+        if r.log_task:
+            r.log_task.cancel()
+        r.idle.set()
+
+    # ------------------------------------------------------------ idle unload
+    async def _reap_loop(self):
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                await self.reap()
+            except Exception:                      # never let the reaper die
+                log.exception("reaper")
+
+    async def reap(self, now: float | None = None):
+        now = time.monotonic() if now is None else now
+        for r in list(self.runners.values()):
+            if not r.ready:
+                continue
+            if not r.alive:
+                async with self.lock:
+                    await self._stop(r, "runner exited")
+            elif r.in_flight == 0 and r.expires_at is not None and now >= r.expires_at:
+                async with self.lock:
+                    if r.in_flight == 0 and r.expires_at is not None and now >= r.expires_at:
+                        await self._stop(r, "idle (keep_alive expired)")
+
+
+def _noise(line: str) -> bool:
+    """Per-request lines from llama-server that would flood the journal (the gateway logs requests itself)."""
+    return any(s in line for s in ("log_server_r: request", "update_slots:", "slot update_slots",
+                                   "slot launch_slot_", "slot print_timing", "slot release",
+                                   "srv  params_from_", "get_availabl", "prompt eval time", "       eval time",
+                                   "      total time", "slot get_availabl", "srv  log_server_r"))

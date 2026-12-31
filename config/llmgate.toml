@@ -1,0 +1,73 @@
+# llmgate on this machine (RTX 2080 Ti 11 GB, Ryzen 7 3800X, 32 GB RAM).
+# Names, sampling defaults, system prompts and capabilities are copied from the Ollama models they
+# replace (ollama show), so clients see the same models. GGUF files are Ollama's own blobs
+# (bin/import-ollama-models), so the weights are bit-identical.
+#
+# Server arguments common to the chat models:
+#   -c / -np / -kvu   one KV pool of 16k tokens shared by 4 parallel slots: concurrent requests batch
+#                     together, and any request may use up to the whole pool (no num_ctx reloads:
+#                     the request's num_ctx is ignored)
+#   -fa on            flash attention (Turing has its own FA kernels in ggml-cuda)
+#   -cram 512         host-RAM prompt cache capped at 512 MiB (the default 8 GiB is too much here)
+#   --reasoning-format deepseek   thinking comes back separately (Ollama's "thinking" field)
+#   --fit (default on) fits what does not fit in free VRAM into system RAM, as Ollama did
+
+[gateway]
+host = "127.0.0.1"
+port = 11434
+llama_server = "llama-server"          # from PATH (the flake's wrapper puts the pinned build there)
+models_dir = "/home/vincent/srv/data/llmgate/models"
+port_base = 11500                      # llama-server instances: 11500, 11501, ... (one per model)
+keep_alive = "5m"                      # Ollama's default; a GPU job here waits for the idle model to leave
+load_timeout = 600
+
+[models."gemma4:12b"]
+gguf = "gemma4-12b.a.gguf"
+mmproj = "gemma4-12b.b.gguf"
+capabilities = ["completion", "vision", "audio", "tools", "thinking"]
+defaults = { temperature = 1.0, top_k = 64, top_p = 0.95 }
+think_default = false
+vram_mb = 8200
+args = ["-c", "16384", "-np", "4", "-kvu", "-fa", "on", "-cram", "512", "--reasoning-format", "deepseek"]
+details = { family = "gemma4", families = ["gemma4"], parameter_size = "11.9B", quantization_level = "Q4_K_M", context_length = 262144, embedding_length = 3840, digest = "6114515d63c1" }
+
+[models."nomic-embed-text"]
+kind = "embed"
+gguf = "nomic-embed-text-f16.gguf"
+vram_mb = 600
+# nomic-bert's trained context is 2048 tokens; one batch must hold a whole input
+args = ["--embedding", "--pooling", "mean", "-c", "8192", "-b", "2048", "-ub", "2048", "-np", "4", "-kvu"]
+details = { family = "nomic-bert", families = ["nomic-bert"], parameter_size = "137M", quantization_level = "F16", context_length = 2048, embedding_length = 768, digest = "0a109f422b47" }
+
+[models."qwen2.5:7b-instruct"]
+gguf = "qwen2.5-7b-instruct-q4_K_M.gguf"
+system = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+capabilities = ["completion", "tools"]
+vram_mb = 5600
+args = ["-c", "16384", "-np", "4", "-kvu", "-fa", "on", "-cram", "512"]
+details = { family = "qwen2", families = ["qwen2"], parameter_size = "7.6B", quantization_level = "Q4_K_M", context_length = 32768, embedding_length = 3584, digest = "845dbda0ea48" }
+
+[models."qwen2.5-coder:1.5b"]
+gguf = "qwen2.5-coder-1.5b-q4_K_M.gguf"
+system = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+capabilities = ["completion", "tools", "insert"]
+vram_mb = 1600
+args = ["-c", "16384", "-np", "4", "-kvu", "-fa", "on", "-cram", "512"]
+details = { family = "qwen2", families = ["qwen2"], parameter_size = "1.5B", quantization_level = "Q4_K_M", context_length = 32768, embedding_length = 1536, digest = "d7372fd82851" }
+
+[models."qwen2.5:14b-instruct-q4_K_M"]
+gguf = "qwen2.5-14b-instruct-q4_K_M.gguf"
+system = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+capabilities = ["completion", "tools"]
+vram_mb = 9800
+args = ["-c", "8192", "-np", "2", "-kvu", "-fa", "on", "-cram", "512"]
+details = { family = "qwen2", families = ["qwen2"], parameter_size = "14.8B", quantization_level = "Q4_K_M", context_length = 32768, embedding_length = 5120, digest = "7cdf5a0187d5" }
+
+[models."qwen14b-custom"]
+gguf = "qwen2.5-14b-instruct-q4_K_M.gguf"
+system = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+capabilities = ["completion", "tools"]
+defaults = { temperature = 0.2 }
+vram_mb = 9800
+args = ["-c", "8192", "-np", "2", "-kvu", "-fa", "on", "-cram", "512"]
+details = { family = "qwen2", families = ["qwen2"], parameter_size = "14.8B", quantization_level = "Q4_K_M", context_length = 32768, embedding_length = 5120, parent_model = "qwen2.5:14b-instruct-q4_K_M", digest = "e10bcdd21184" }
