@@ -313,6 +313,7 @@ def main():
     ap.add_argument("--ignore-quiet-hours", action="store_true", help="the owner has lifted quiet hours")
     ap.add_argument("--out", required=True)
     ap.add_argument("--only", choices=["a", "b"], help="run one side only")
+    ap.add_argument("--a-from", type=pathlib.Path, help="take side A (and its cases) from an earlier report; runs B only")
     args = ap.parse_args()
 
     def log(msg):
@@ -332,10 +333,22 @@ def main():
         log(f"GPU still has {mb} MiB held by another process: waiting")
         time.sleep(30)
 
-    cases = cached_requests(args.cache, args.cases)
+    prev = json.loads(args.a_from.read_text()) if args.a_from else None
+    if prev:
+        args.only = "b"
+    # with --a-from, look the earlier cases up among all cached requests (renders add new ones meanwhile)
+    cases = cached_requests(args.cache, 10**9 if prev else args.cases)
+    if prev:                                         # the same cases as the earlier run, in its order
+        by_file = {c["file"]: c for c in cases}
+        missing = [f for f in prev["cases"] if f not in by_file]
+        if missing:
+            sys.exit(f"--a-from: {len(missing)} cases of the earlier run are no longer found, e.g. {missing[0]}")
+        cases = [by_file[f] for f in prev["cases"]]
     gen_system = read_system(args.generate_system) if args.generate_system else None
     texts = [t for t in EMBED_TEXTS if t]
     report = {"date": dt.datetime.now().isoformat(timespec="seconds"), "cases": [c["file"] for c in cases]}
+    if prev:
+        report["a"], report["a_from"] = prev["a"], str(args.a_from)
     try:
         for side, base in (("a", args.a), ("b", args.b)):
             if args.only and side != args.only:
