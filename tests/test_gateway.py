@@ -218,3 +218,50 @@ async def test_raw_generate_uses_completion(gw):
 def test_parse_duration():
     p = cfgmod.parse_duration
     assert p("5m") == 300 and p(30) == 30 and p("1h") == 3600 and p("0") == 0 and p("-1") is None and p(-1) is None
+
+
+async def test_backend_port_needs_the_gateways_key(gw):
+    import aiohttp
+    g, c = gw
+    assert (await c.post("/api/chat", json={"model": "gemma4:12b", "stream": False,
+                                            "messages": [{"role": "user", "content": "hi"}]})).status == 200
+    r = g.mgr.runners["gemma4:12b"]
+    async with aiohttp.ClientSession() as s:               # another local process, no key
+        async with s.post(f"{r.base}/v1/chat/completions", json={"messages": []}) as resp:
+            assert resp.status == 401
+        async with s.get(f"{r.base}/health") as resp:
+            assert resp.status == 200
+    assert str(g.mgr.api_key) not in " ".join(g.mgr.command(g.cfg.models["gemma4:12b"], r.port))
+
+
+async def test_origins_like_ollama(gw):
+    g, c = gw
+    assert (await c.get("/api/tags")).status == 200                                   # no Origin: curl, Python
+    ok = await c.get("/api/tags", headers={"Origin": "http://localhost:5173"})
+    assert ok.status == 200 and ok.headers["Access-Control-Allow-Origin"] == "http://localhost:5173"
+    assert (await c.get("/api/tags", headers={"Origin": "https://evil.example"})).status == 403
+    assert (await c.get("/api/tags", headers={"Origin": "http://localhost.evil.example"})).status == 403
+    assert (await c.get("/api/tags", headers={"Origin": "null"})).status == 403
+    pre = await c.options("/api/chat", headers={"Origin": "http://127.0.0.1:3000", "Access-Control-Request-Method": "POST",
+                                                "Access-Control-Request-Headers": "content-type"})
+    assert pre.status == 204 and pre.headers["Access-Control-Allow-Headers"] == "content-type"
+    assert (await c.options("/api/chat", headers={"Origin": "https://evil.example",
+                                                  "Access-Control-Request-Method": "POST"})).status == 403
+    # streamed answers carry the header too (sent before the body)
+    s = await c.post("/api/chat", json={"model": "gemma4:12b", "messages": [{"role": "user", "content": "hi"}]},
+                     headers={"Origin": "http://localhost"})
+    assert s.status == 200 and s.headers["Access-Control-Allow-Origin"] == "http://localhost"
+
+
+async def test_dns_rebinding_host_refused(gw):
+    g, c = gw
+    assert (await c.get("/api/tags", headers={"Host": "attacker.example:11434"})).status == 403
+    for h in ("localhost:11434", "127.0.0.1:11434", "[::1]:11434", "host.docker.internal:11434", "box.local"):
+        assert (await c.get("/api/tags", headers={"Host": h})).status == 200, h
+
+
+def test_origin_patterns():
+    from llmgate.origins import allowed_origins, origin_ok
+    pats = allowed_origins(["https://app.example.org"])
+    assert origin_ok("https://app.example.org", pats) and origin_ok("app://obsidian.md", pats)
+    assert origin_ok("http://0.0.0.0:8080", pats) and not origin_ok("https://app.example.org.evil", pats)

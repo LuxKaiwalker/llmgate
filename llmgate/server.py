@@ -10,6 +10,7 @@ import aiohttp
 from aiohttp import web
 
 from . import ollama as ol
+from . import origins
 from .config import Config, ModelConfig, parse_duration
 from .manager import LoadError, Manager, gpu_mem_by_pid
 
@@ -400,7 +401,9 @@ class Gateway:
 
     # ------------------------------------------------------------ app
     def app(self) -> web.Application:
-        a = web.Application(client_max_size=256 * 1024 * 1024)
+        a = web.Application(client_max_size=256 * 1024 * 1024, middlewares=[
+            origins.middleware(origins.allowed_origins(self.cfg.origins), origins.is_loopback(self.cfg.listen_host))])
+        a.on_response_prepare.append(origins.on_prepare)
         a.add_routes([
             web.get("/", self.root),            # aiohttp answers HEAD for GET routes
             web.get("/api/version", self.version), web.get("/api/tags", self.tags), web.get("/api/ps", self.ps),

@@ -17,6 +17,7 @@ import contextlib
 import logging
 import os
 import re
+import secrets
 import signal
 import time
 from dataclasses import dataclass, field
@@ -91,19 +92,24 @@ async def gpu_mem_by_pid() -> dict[int, int]:
 
 
 class Manager:
-    def __init__(self, cfg: Config, *, free_mb=gpu_free_mb, session: aiohttp.ClientSession | None = None):
+    def __init__(self, cfg: Config, *, free_mb=gpu_free_mb):
         self.cfg = cfg
         self.runners: dict[str, Runner] = {}
         self.lock = asyncio.Lock()
         self.free_mb = free_mb
-        self._session = session
+        self._session: aiohttp.ClientSession | None = None
+        # llama-server's ports take no key by default and answer any web page (CORS *); each gateway
+        # start draws a random key, hands it over in the environment (argv is world-readable in ps)
+        # and sends it with every backend request, so only the gateway can use them.
+        self.api_key = secrets.token_urlsafe(32)
         self._reaper: asyncio.Task | None = None
         self.ports = {m: cfg.port_base + i for i, m in enumerate(sorted(cfg.models))}
 
     @property
     def session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=10))
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
+                                                  headers={"Authorization": f"Bearer {self.api_key}"})
         return self._session
 
     async def start(self):
@@ -209,7 +215,7 @@ class Manager:
         t0 = time.monotonic()
         r.proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True)
+            start_new_session=True, env=dict(os.environ, LLAMA_API_KEY=self.api_key))
         r.log_task = asyncio.create_task(self._pipe_log(r))
         self.runners[m.name] = r
         deadline = t0 + self.cfg.load_timeout

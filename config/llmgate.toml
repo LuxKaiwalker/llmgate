@@ -21,6 +21,7 @@ port_base = 11500                      # llama-server instances: 11500, 11501, .
 keep_alive = "5m"                      # Ollama's default; a GPU job here waits for the idle model to leave
 load_timeout = 600
 fit_target_mb = 512                    # VRAM left free by llama-server's fit; its default 1024 put gemma4 layers on the CPU
+origins = []                           # web pages allowed besides localhost/127.0.0.1/app pages, like OLLAMA_ORIGINS
 
 [models."gemma4:12b"]
 gguf = "gemma4-12b.a.gguf"

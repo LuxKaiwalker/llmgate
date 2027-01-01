@@ -36,6 +36,8 @@ class Config:
     # layers to the CPU next to the desktop's ~1.7 GB, which costs MTP its whole gain (80 -> 56 tok/s).
     fit_target_mb: int = 512
     log_requests: bool = True
+    # web pages allowed to call the gateway besides localhost/127.0.0.1/app pages (OLLAMA_ORIGINS adds more)
+    origins: list[str] = field(default_factory=list)
     models: dict[str, ModelConfig] = field(default_factory=dict)
 
     def resolve(self, name: str | None) -> ModelConfig | None:
@@ -85,6 +87,7 @@ def load(path: str | pathlib.Path) -> Config:
         load_timeout=float(g.get("load_timeout", 600)),
         fit_target_mb=int(g.get("fit_target_mb", 512)),
         log_requests=bool(g.get("log_requests", True)),
+        origins=list(g.get("origins", [])),
     )
     for name, m in raw.get("models", {}).items():
         cname = canonical(name)

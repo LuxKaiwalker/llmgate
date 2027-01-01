@@ -17,6 +17,14 @@ args, _ = ap.parse_known_args()
 DELAY = float(os.environ.get("FAKE_LOAD_DELAY", "0.2"))
 TIMINGS = {"prompt_n": 7, "prompt_ms": 12.5, "predicted_n": 3, "predicted_ms": 30.0, "cache_n": 0}
 ready = False
+KEY = os.environ.get("LLAMA_API_KEY")
+
+
+@web.middleware
+async def auth(req, handler):
+    if KEY and req.path not in ("/health", "/v1/health") and req.headers.get("Authorization") != f"Bearer {KEY}":
+        return web.json_response({"error": {"message": "Invalid API Key"}}, status=401)
+    return await handler(req)
 
 
 async def health(_):
@@ -58,7 +66,7 @@ async def completion(req):
 
 async def main():
     global ready
-    app = web.Application()
+    app = web.Application(middlewares=[auth])
     app.add_routes([web.get("/health", health), web.post("/v1/chat/completions", chat),
                     web.post("/v1/embeddings", embeddings), web.post("/embedding", embedding),
                     web.post("/completion", completion), web.post("/infill", completion)])

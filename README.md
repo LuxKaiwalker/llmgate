@@ -40,6 +40,16 @@ Sampling options merge as Ollama's defaults, then the model's defaults, then the
 timing fields (`prompt_eval_count`, `eval_duration`, ...) filled from llama-server's timings.
 `GET /gateway/status` shows what is loaded, on which port and pid, and when it expires.
 
+## Who may call it
+
+- **Web pages:** like Ollama, the gateway refuses requests whose `Origin` is not localhost,
+  127.0.0.1 or 0.0.0.0 (any port) or an app/file/tauri/vscode page. More origins come from `origins`
+  in the config or `OLLAMA_ORIGINS`. While it listens on loopback it also refuses `Host` headers that
+  are not local names, which stops DNS rebinding. Requests without an `Origin` (curl, Python) pass.
+- **The llama-server ports:** each gateway start draws a random API key, passes it to its
+  llama-servers in the environment (not on the command line, which any user can read) and sends it
+  with every request. Other programs and web pages get 401 there; only `/health` stays open.
+
 ## The llama.cpp build
 
 `nix/llama-cpp.nix` overrides nixpkgs' `llama-cpp` (CUDA on) to an upstream build tag, compiled for
