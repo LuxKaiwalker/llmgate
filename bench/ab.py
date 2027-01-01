@@ -322,16 +322,23 @@ def main():
     hour = dt.datetime.now().hour
     if (hour >= 22 or hour < 7) and not args.ignore_quiet_hours:
         sys.exit("quiet hours (22:00-07:00): not running")
-    lock = None
+    # Wait for an empty GPU without the lock, take the lock, check again: an Ollama client loads models
+    # without the lock, and holding it while waiting for them would block the jobs that do take it.
     if args.lock:
         args.lock.parent.mkdir(parents=True, exist_ok=True)
-        lock = open(args.lock, "a+")
+    lock = open(args.lock, "a+") if args.lock else None
+    while True:
+        while (mb := foreign_gpu_mb()) > 0:
+            log(f"GPU has {mb} MiB held by another process: waiting (not holding the lock)")
+            time.sleep(30)
+        if not lock:
+            break
         log(f"waiting for {args.lock} (other GPU jobs hold it while they run)")
         fcntl.flock(lock, fcntl.LOCK_EX)
-        log("got the GPU lock")
-    while (mb := foreign_gpu_mb()) > 0:
-        log(f"GPU still has {mb} MiB held by another process: waiting")
-        time.sleep(30)
+        if foreign_gpu_mb() == 0:
+            log("got the GPU lock")
+            break
+        fcntl.flock(lock, fcntl.LOCK_UN)
 
     prev = json.loads(args.a_from.read_text()) if args.a_from else None
     if prev:
@@ -353,6 +360,11 @@ def main():
         for side, base in (("a", args.a), ("b", args.b)):
             if args.only and side != args.only:
                 continue
+            if lock and manages_gpu_lock(base):
+                # an llmgate with gpu_lock takes the same lock for its models: holding it here would
+                # deadlock, and the gateway keeps other GPU jobs off while its model is loaded
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                log(f"[{side.upper()}] the gateway takes the GPU lock itself: released ours")
             report[side] = run_side(base, side.upper(), cases, gen_system, log)
             report[side]["embed"] = embeddings(base, texts)
             unload(base)
@@ -373,6 +385,15 @@ def main():
     pathlib.Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=1))
     if "a" in report and "b" in report:
         print(summary(report, cases))
+
+
+def manages_gpu_lock(base: str) -> bool:
+    """True for an llmgate configured with gpu_lock (its /gateway/status reports the lock)."""
+    try:
+        with urllib.request.urlopen(base + "/gateway/status", timeout=5) as r:
+            return json.load(r).get("gpu_lock") is not None
+    except Exception:
+        return False
 
 
 def summary(rep: dict, cases) -> str:

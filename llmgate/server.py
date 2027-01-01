@@ -443,7 +443,8 @@ class Gateway:
             {"model": r.cfg.name, "port": r.port, "pid": r.proc.pid if r.proc else None, "ready": r.ready,
              "in_flight": r.in_flight, "load_s": round(r.load_seconds, 1),
              "expires_in_s": None if r.expires_at is None else round(r.expires_at - now, 1),
-             "keep_forever": r.keep_forever} for r in self.mgr.runners.values()]})
+             "keep_forever": r.keep_forever} for r in self.mgr.runners.values()],
+            "gpu_lock": self.mgr.gpu.status() if self.mgr.gpu else None})
 
     async def unsupported(self, request):
         return err(501, "models are managed by llmgate's config file, not through this API")

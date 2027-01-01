@@ -1,6 +1,7 @@
 """Gateway configuration: one TOML file, the models this machine serves and how llama-server runs them."""
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import tomllib
@@ -22,6 +23,8 @@ class ModelConfig:
     think_default: bool | None = None  # chat_template_kwargs.enable_thinking when a request sends no "think"
     system: str | None = None          # default system prompt (Ollama Modelfile SYSTEM), used when none is sent
     details: dict = field(default_factory=dict)          # /api/tags "details" (family, parameter_size, ...)
+    gpu_lock: bool = True              # hold the shared GPU lock while loaded (off for small models that fit
+                                       # next to any GPU job, so they never wait hours behind one)
 
 
 @dataclass
@@ -38,6 +41,10 @@ class Config:
     log_requests: bool = True
     # web pages allowed to call the gateway besides localhost/127.0.0.1/app pages (OLLAMA_ORIGINS adds more)
     origins: list[str] = field(default_factory=list)
+    # the lock file this machine's GPU jobs flock while they run (None: the gateway ignores other jobs),
+    # and how long the gateway keeps it at least before giving the GPU to a job waiting for it
+    gpu_lock: pathlib.Path | None = None
+    gpu_lock_min_hold: float = 30.0
     models: dict[str, ModelConfig] = field(default_factory=dict)
 
     def resolve(self, name: str | None) -> ModelConfig | None:
@@ -88,6 +95,9 @@ def load(path: str | pathlib.Path) -> Config:
         fit_target_mb=int(g.get("fit_target_mb", 512)),
         log_requests=bool(g.get("log_requests", True)),
         origins=list(g.get("origins", [])),
+        gpu_lock=pathlib.Path(lock).expanduser() if (lock := os.environ.get("LLMGATE_GPU_LOCK")
+                                                      or g.get("gpu_lock")) else None,
+        gpu_lock_min_hold=parse_duration(g.get("gpu_lock_min_hold", "30s")) or 0.0,
     )
     for name, m in raw.get("models", {}).items():
         cname = canonical(name)
@@ -103,6 +113,7 @@ def load(path: str | pathlib.Path) -> Config:
             defaults=dict(m.get("defaults", {})),
             capabilities=list(m.get("capabilities", ["embedding"] if m.get("kind") == "embed" else ["completion"])),
             vram_mb=int(m.get("vram_mb", 0)),
+            gpu_lock=bool(m.get("gpu_lock", True)),
             think_default=m.get("think_default"),
             system=m.get("system"),
             details=dict(m.get("details", {})),

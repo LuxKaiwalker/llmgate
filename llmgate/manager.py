@@ -25,10 +25,12 @@ from dataclasses import dataclass, field
 import aiohttp
 
 from .config import Config, ModelConfig
+from .gpulock import GpuLock, _cmd, tree
 
 log = logging.getLogger("llmgate.manager")
 
 VRAM_MARGIN_MB = 300
+LOCK_WAIT_WARN_S = 600.0                       # see Manager._check_lock_wait
 
 
 class LoadError(RuntimeError):
@@ -102,6 +104,11 @@ class Manager:
         # start draws a random key, hands it over in the environment (argv is world-readable in ps)
         # and sends it with every backend request, so only the gateway can use them.
         self.api_key = secrets.token_urlsafe(32)
+        self.gpu = GpuLock(cfg.gpu_lock) if cfg.gpu_lock else None
+        self._gpu_pending = 0                       # requests between "needs the lock" and "model loaded"
+        self._yielded = asyncio.Event()             # set while not giving the GPU away
+        self._yielded.set()
+        self._wait_warned = False
         self._reaper: asyncio.Task | None = None
         self.ports = {m: cfg.port_base + i for i, m in enumerate(sorted(cfg.models))}
 
@@ -120,6 +127,8 @@ class Manager:
             self._reaper.cancel()
         for r in list(self.runners.values()):
             await self._stop(r, "gateway shutting down")
+        if self.gpu is not None:
+            self.gpu.release("gateway shutting down")
         if self._session:
             await self._session.close()
 
@@ -148,7 +157,23 @@ class Manager:
             r.keep_forever = False
             r.expires_at = time.monotonic() + ka
 
+    def needs_lock(self, m: ModelConfig) -> bool:
+        return self.gpu is not None and m.gpu_lock
+
     async def ensure(self, m: ModelConfig) -> Runner:
+        if not self.needs_lock(m):
+            return await self._ensure(m)
+        self._gpu_pending += 1
+        try:
+            while True:
+                await self._yielded.wait()          # giving the GPU to a waiting job: queue behind it
+                await self.gpu.acquire()
+                if self._yielded.is_set() and self.gpu.held:
+                    return await self._ensure(m)
+        finally:
+            self._gpu_pending -= 1
+
+    async def _ensure(self, m: ModelConfig) -> Runner:
         r = self.runners.get(m.name)
         if r and r.ready and r.alive:
             return r
@@ -294,6 +319,10 @@ class Manager:
 
     async def reap(self, now: float | None = None):
         now = time.monotonic() if now is None else now
+        if self.gpu is not None and self.gpu.held:
+            await self._share_gpu(now)
+        elif self.gpu is not None:
+            await self._check_lock_wait(now)
         for r in list(self.runners.values()):
             if not r.ready:
                 continue
@@ -304,6 +333,54 @@ class Manager:
                 async with self.lock:
                     if r.in_flight == 0 and r.expires_at is not None and now >= r.expires_at:
                         await self._stop(r, "idle (keep_alive expired)")
+
+
+    async def _check_lock_wait(self, now: float):
+        """Warn once per wait when requests have waited LOCK_WAIT_WARN_S for a lock whose holder (and its
+        children) use no GPU memory: most likely a job that calls this gateway while holding the lock,
+        which waits for ever."""
+        started = self.gpu.wait_started
+        if started is None:
+            self._wait_warned = False
+            return
+        if self._wait_warned or now - started < LOCK_WAIT_WARN_S:
+            return
+        holders, _ = self.gpu.others()
+        mem = await gpu_mem_by_pid()
+        if holders and not any(mem.get(p) for h in holders for p in tree(h)):
+            log.warning("requests have waited %.0f min for %s, held by %s, which uses no GPU memory: a job "
+                        "that calls this gateway while holding the lock would wait for ever",
+                        (now - started) / 60, self.gpu.path, "; ".join(f"pid {p} ({_cmd(p)})" for p in holders))
+        self._wait_warned = True
+
+    async def _share_gpu(self, now: float):
+        """Release the GPU lock when no loaded model needs it; give the GPU to a job waiting for the lock
+        once the gateway has held it gpu_lock_min_hold (so two polite jobs do not hand it back and forth
+        on every request): new requests queue, the models unload once their requests finish, then the
+        gateway waits behind that job for the lock again."""
+        locked = [r for r in self.runners.values() if self.needs_lock(r.cfg)]
+        if not locked and self._gpu_pending == 0:
+            self.gpu.release("no loaded model needs the GPU")
+            return
+        _, waiters = self.gpu.others()
+        if not waiters or now - (self.gpu.held_since or now) < self.cfg.gpu_lock_min_hold:
+            return
+        if self._yielded.is_set():
+            log.info("giving the GPU to %s (waiting for %s): unloading %s once idle",
+                     "; ".join(f"pid {p} ({_cmd(p)})" for p in waiters), self.gpu.path,
+                     ", ".join(r.cfg.name for r in locked) or "nothing")
+            self._yielded.clear()
+        if any(r.in_flight or not r.ready for r in locked):
+            return                                  # busy or still loading: next tick
+        async with self.lock:
+            for r in locked:
+                await self._stop(r, "another GPU job is waiting for the GPU lock")
+        self.gpu.release("another GPU job is waiting for it")
+        for _ in range(20):                         # let the waiter take it before queueing again
+            await asyncio.sleep(0.25)
+            if self.gpu.others()[0]:
+                break
+        self._yielded.set()
 
 
 _OFFLOADED = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")

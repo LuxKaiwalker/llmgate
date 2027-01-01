@@ -22,11 +22,14 @@ keep_alive = "5m"                      # Ollama's default; a GPU job here waits 
 load_timeout = 600
 fit_target_mb = 512                    # VRAM left free by llama-server's fit; its default 1024 put gemma4 layers on the CPU
 origins = []                           # web pages allowed besides localhost/127.0.0.1/app pages, like OLLAMA_ORIGINS
+# gpu_lock = "/path/to/gpu.lock"       # the lock file other GPU jobs flock (README: sharing the GPU);
+                                       # this machine sets it with LLMGATE_GPU_LOCK in the service unit
+gpu_lock_min_hold = "30s"              # then the GPU goes to a job waiting for the lock, between requests
 
 [models."gemma4:12b"]
 gguf = "gemma4-12b.a.gguf"
 mmproj = "gemma4-12b.b.gguf"
-draft = "gemma4-12b.mtp.gguf"          # Gemma 4's MTP draft head, as Ollama runs it (draft_num_predict 3)
+draft = "gemma4-12b.mtp.gguf"          # Gemma 4's MTP draft head (Ollama drafts 3 tokens; 2 is faster here)
 capabilities = ["completion", "vision", "audio", "tools", "thinking"]
 defaults = { temperature = 1.0, top_k = 64, top_p = 0.95 }
 think_default = true            # Ollama thinks when a request sends no "think" (A/B 1 Jan: membase-style requests got thinking)
@@ -34,15 +37,19 @@ vram_mb = 9000
 # One slot, like Ollama: Gemma 4's sliding-window KV cache is per slot (~320 KiB/token over 40 layers),
 # so 4 slots did not fit next to the desktop and llama-server's fit moved layers to the CPU (4x slower).
 # -cram 0: a saved prompt state is 0.5-1.2 GB here (it includes the SWA cache), and RAM is short.
-args = ["-c", "8192", "-np", "1", "-fa", "on", "-b", "512", "-ub", "512", "-cram", "0",
+# Sweep 1 Jan 2027 (greedy and sampled, two prompts): drafting 2 tokens is 6-12 % faster than 3 (84-90
+# against 76-83 tok/s), 4-5 are slower, q8_0 KV caches gain nothing. --poll 0: same speed, and the
+# CPU threads sleep instead of spinning next to the TTS and browser jobs.
+args = ["-c", "8192", "-np", "1", "-fa", "on", "-b", "512", "-ub", "512", "-cram", "0", "--poll", "0",
         "--reasoning-format", "deepseek",
-        "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-backend-sampling"]
+        "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-draft-backend-sampling"]
 details = { family = "gemma4", families = ["gemma4"], parameter_size = "11.9B", quantization_level = "Q4_K_M", context_length = 262144, embedding_length = 3840, digest = "6114515d63c1" }
 
 [models."nomic-embed-text"]
 kind = "embed"
 gguf = "nomic-embed-text-f16.gguf"
 vram_mb = 600
+gpu_lock = false                # 0.6 GB fits next to any GPU job: never waits behind the lock
 # nomic-bert's trained context is 2048 tokens; one batch must hold a whole input
 args = ["--embedding", "--pooling", "mean", "-c", "8192", "-b", "2048", "-ub", "2048", "-np", "4", "-kvu"]
 details = { family = "nomic-bert", families = ["nomic-bert"], parameter_size = "137M", quantization_level = "F16", context_length = 2048, embedding_length = 768, digest = "0a109f422b47" }

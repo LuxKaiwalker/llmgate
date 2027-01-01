@@ -50,6 +50,21 @@ timing fields (`prompt_eval_count`, `eval_duration`, ...) filled from llama-serv
   llama-servers in the environment (not on the command line, which any user can read) and sends it
   with every request. Other programs and web pages get 401 there; only `/health` stays open.
 
+## Sharing the GPU with other jobs
+
+On a machine where other GPU jobs (TTS renders, training, GPU browser tests) flock a shared lock
+file while they run, set `gpu_lock` to that file. The gateway then takes part:
+
+- it holds the lock while a model that needs it is loaded (`gpu_lock = false` per model exempts small
+  ones, such as an embedding model, that fit next to any job);
+- a request that arrives while another job holds the lock waits until that job is done;
+- when another job waits for the lock, the gateway gives the GPU up between requests: new requests
+  queue, the models unload once the running ones finish, and the gateway queues behind that job. It
+  keeps the lock at least `gpu_lock_min_hold` (30 s) first, so two jobs that both give way do not
+  hand the GPU back and forth on every request.
+
+`/gateway/status` shows who holds the lock and who waits for it (from `/proc/locks`).
+
 ## The llama.cpp build
 
 `nix/llama-cpp.nix` overrides nixpkgs' `llama-cpp` (CUDA on) to an upstream build tag, compiled for
@@ -84,26 +99,39 @@ On the machine it runs as a systemd service, with Ollama kept on another port as
 
 ## Status
 
-The gateway and its tests are done (16 tests, against a stand-in llama-server that echoes what it
+The gateway and its tests are done (26 tests, against a stand-in llama-server that echoes what it
 receives). The A/B comparison against Ollama 0.40.3 on the real models (`bench/ab.py`: real client
 requests replayed greedily on both sides) ran on 1 January 2027, on an RTX 2080 Ti next to a
 desktop session:
 
-| | Ollama | llmgate |
-|---|---|---|
-| median seconds per structured request | 7.81 | 8.28 |
-| decode through the API (tok/s) | 84.7 | 71.5 |
-| decode, llama-server directly, MTP draft on (tok/s) | 80.2–80.8 | 79.2–80.2 |
-| schema-valid answers | 12/12 | 12/12 |
-| embedding cosine against Ollama's vectors | | ≥ 0.999994 |
-| vision answer | identical | identical |
+| | Ollama | llmgate, first run | llmgate now |
+|---|---|---|---|
+| median seconds per structured request | 7.81 | 36.2 | 7.27–7.49 |
+| decode through the API (tok/s) | 84.7 | 19.3 | 83.4 |
+| 4 concurrent requests, aggregate (tok/s) | 78.5 | 36.0 | 78.1 |
+| tokens for a short structured answer | 13 | 18 | 13 |
+| schema-valid answers | 12/12 | 12/12 | 12/12 |
+| embedding cosine against Ollama's vectors | | ≥ 0.999994 | ≥ 0.999994 |
+| vision answer | | different | identical |
 
-Greedy answers are identical in 3 of 12 cases: the two builds are different llama.cpp versions.
-Two findings from the runs are fixed in the config: llama-server's memory fit keeps 1024 MiB free
-by default, which next to a desktop put 2 of gemma4's 48 layers on the CPU and cancelled the MTP
-draft's gain (`fit_target_mb = 512` now), and the gateway now reads the GPU/CPU layer split from
-llama-server's log and warns when a model is not fully on the GPU. Open: the gap between decode
-through the API and directly, and the switch-over.
+What closed the gap, in order:
+
+- **Memory fit.** llama-server keeps 1024 MiB free by default, which next to a desktop put 2 of
+  gemma4's 48 layers on the CPU and cancelled the MTP draft's gain: `fit_target_mb = 512`. The
+  gateway reads the GPU/CPU layer split from llama-server's log and warns when a model is not fully
+  on the GPU.
+- **Ollama's defaults.** Ollama 0.40.3 sends `repeat_penalty 1.0`; the gateway sent 1.1 (older
+  Ollama). Any penalty runs llama.cpp's penalty sampler on the CPU for every drafted token:
+  71 → 83 tok/s.
+- **Bare JSON.** For `response_format`, llama-server's chat parser also accepts JSON inside a
+  Markdown fence, and Gemma takes the fence. Requests with a `format` and no thinking, tools or
+  images now go through the model's template and `/completion` with `json_schema`, as Ollama does.
+- **Draft length.** A sweep (two prompts, greedy and sampled) found 2 drafted tokens 6–12 % faster
+  than Ollama's 3 (84–90 against 76–83 tok/s directly on llama-server); 4 and 5 are slower, and q8_0
+  KV caches gain nothing. The A/B above ran with 3.
+
+Greedy answers are identical in 4 of 12 cases: the two builds are different llama.cpp versions, and
+long answers drift apart after a few hundred characters. Open: the switch-over.
 
 ## Licence
 
