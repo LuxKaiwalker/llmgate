@@ -131,6 +131,8 @@ class Gateway:
         try:
             async with self.mgr.use(m, ka) as runner:
                 load_s = time.monotonic() - t0
+                if (schema := ol.strict_schema(m, req)) is not None:
+                    return await self._strict(request, runner, m, body, schema, endpoint, key, t0, load_s)
                 if not body["stream"]:
                     data = await self._post(runner, "/v1/chat/completions", body)
                     ch = (data.get("choices") or [{}])[0]
@@ -150,6 +152,53 @@ class Gateway:
         except LoadError as e:
             self._log(endpoint, m.name, t0, status=500, note=str(e))
             return err(500, str(e))
+
+    async def _strict(self, request, runner, m, body, schema, endpoint, key, t0, load_s):
+        """A formatted answer: the model's own chat template renders the prompt, /completion generates
+        with json_schema (bare JSON from the first token, as Ollama does). See ol.strict_schema."""
+        tpl = {"messages": body["messages"]}
+        if "chat_template_kwargs" in body:
+            tpl["chat_template_kwargs"] = body["chat_template_kwargs"]
+        prompt = (await self._post(runner, "/apply-template", tpl))["prompt"]
+        cb = {k: v for k, v in body.items() if k not in ("model", "messages", "response_format", "chat_template_kwargs",
+                                                          "stream_options", "max_tokens", "tools")}
+        cb.update(prompt=prompt, json_schema=schema)
+
+        def record(content: str, done: bool) -> dict:
+            out = {"model": m.name, "created_at": ol.now_iso()}
+            if key == "message":
+                out["message"] = {"role": "assistant", "content": content}
+            else:
+                out["response"] = content
+            out["done"] = done
+            return out
+
+        def final(content: str, timings, stop_type) -> dict:
+            st = ol.stats(timings, None, time.monotonic() - t0, load_s)
+            self._log(endpoint, m.name, t0, st, note="strict")
+            return {**record(content, True), "done_reason": "length" if stop_type == "limit" else "stop", **st}
+
+        if not cb["stream"]:
+            data = await self._post(runner, "/completion", cb)
+            return web.json_response(final(data.get("content", ""), data.get("timings"), data.get("stop_type")))
+        resp = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
+        await resp.prepare(request)
+        timings, stop_type = None, None
+        async with self.mgr.session.post(runner.base + "/completion", json=cb) as r:
+            if r.status != 200:
+                msg = _upstream_error(await r.text(), r.status)
+                await resp.write((json.dumps({"error": msg}) + "\n").encode())
+                await resp.write_eof()
+                self._log(endpoint, m.name, t0, status=502, note=msg)
+                return resp
+            async for data in _sse(r):
+                if data.get("content"):
+                    await resp.write((json.dumps(record(data["content"], False)) + "\n").encode())
+                if data.get("stop"):
+                    timings, stop_type = data.get("timings"), data.get("stop_type")
+        await resp.write((json.dumps(final("", timings, stop_type)) + "\n").encode())
+        await resp.write_eof()
+        return resp
 
     async def _stream_chat(self, request, runner, m, body, endpoint, key, t0, load_s, want_thinking):
         resp = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})

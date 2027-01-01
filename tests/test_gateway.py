@@ -85,14 +85,36 @@ async def test_chat_translation_schema_think_options(gw):
     assert r.status == 200
     j = await r.json()
     b = inner(j)
-    assert b["response_format"] == {"type": "json_schema", "json_schema": {"name": "response", "schema": schema}}
-    assert b["chat_template_kwargs"] == {"enable_thinking": False}
+    # a schema without thinking: template-rendered prompt + /completion json_schema (bare JSON, as Ollama)
+    assert b["json_schema"] == schema and "response_format" not in b and "max_tokens" not in b
+    tpl = json.loads(b["prompt"].removeprefix("TEMPLATE"))
+    assert tpl["chat_template_kwargs"] == {"enable_thinking": False} and tpl["messages"][0]["content"] == "S"
     assert b["temperature"] == 0.3 and b["top_k"] == 64 and b["top_p"] == 0.95   # request > model > Ollama
-    assert b["repeat_penalty"] == 1.1 and b["min_p"] == 0.0                         # Ollama's defaults
-    assert b["max_tokens"] == 50 and "num_ctx" not in b
+    assert b["repeat_penalty"] == 1.0 and b["min_p"] == 0.0 and b["n_keep"] == 4   # Ollama 0.40.3's defaults
+    assert b["n_predict"] == 50 and "num_ctx" not in b
     assert j["done"] is True and j["done_reason"] == "stop"
     assert j["prompt_eval_count"] == 7 and j["eval_count"] == 3
     assert "thinking" not in j["message"]                                           # think false: none
+
+
+async def test_schema_with_thinking_stays_on_chat(gw):
+    g, c = gw
+    schema = {"type": "object"}
+    r = await c.post("/api/chat", json={"model": "gemma4:12b", "stream": False, "think": True, "format": schema,
+                                         "messages": [{"role": "user", "content": "U"}]})
+    b = inner(await r.json())
+    assert b["response_format"] == {"type": "json_schema", "json_schema": {"name": "response", "schema": schema}}
+    assert b["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+async def test_strict_streams_and_json_format(gw):
+    g, c = gw
+    r = await c.post("/api/generate", json={"model": "gemma4:12b", "format": "json", "think": False, "prompt": "P"})
+    lines = [json.loads(x) for x in (await r.text()).splitlines()]
+    assert [x["done"] for x in lines] == [False, False, True] and lines[-1]["done_reason"] == "length"
+    b = json.loads("".join(x["response"] for x in lines))
+    assert b["json_schema"] == {"type": "object"} and b["stream"] is True
+    assert lines[-1]["eval_count"] == 3
 
 
 async def test_chat_streams_by_default(gw):

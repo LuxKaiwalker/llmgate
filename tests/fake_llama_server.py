@@ -61,7 +61,20 @@ async def embedding(req):
 
 async def completion(req):
     b = await req.json()
-    return web.json_response({"content": json.dumps(b, sort_keys=True), "stop_type": "eos", "timings": TIMINGS})
+    content = json.dumps(b, sort_keys=True)
+    if not b.get("stream"):
+        return web.json_response({"content": content, "stop_type": "eos", "timings": TIMINGS})
+    resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+    await resp.prepare(req)
+    for piece in (content[:10], content[10:]):
+        await resp.write(f"data: {json.dumps({'content': piece, 'stop': False})}\n\n".encode())
+    await resp.write(f"data: {json.dumps({'content': '', 'stop': True, 'stop_type': 'limit', 'timings': TIMINGS})}\n\n".encode())
+    return resp
+
+
+async def apply_template(req):
+    b = await req.json()
+    return web.json_response({"prompt": "TEMPLATE" + json.dumps(b, sort_keys=True)})
 
 
 async def main():
@@ -69,7 +82,8 @@ async def main():
     app = web.Application(middlewares=[auth])
     app.add_routes([web.get("/health", health), web.post("/v1/chat/completions", chat),
                     web.post("/v1/embeddings", embeddings), web.post("/embedding", embedding),
-                    web.post("/completion", completion), web.post("/infill", completion)])
+                    web.post("/completion", completion), web.post("/infill", completion),
+                    web.post("/apply-template", apply_template)])
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", args.port).start()

@@ -12,13 +12,15 @@ import math
 
 from .config import ModelConfig
 
-# Ollama's api.DefaultOptions(): what a request gets for anything neither the model's parameters nor
-# the request set. llama-server's own defaults differ (temp 0.8 but top_k 40, top_p 0.95, min_p 0.05,
-# repeat_penalty 1.0), so the gateway always sends these explicitly.
+# Ollama's api.DefaultOptions() (0.40.3, api/types.go): what a request gets for anything neither the
+# model's parameters nor the request set. llama-server's own defaults differ (top_p 0.95, min_p 0.05),
+# so the gateway always sends these explicitly. repeat_penalty is 1.0 there (older Ollama had 1.1):
+# anything else also runs llama.cpp's penalty sampler on the CPU for every drafted token, which cost
+# gemma4 with MTP 14% of its decode speed (71 vs 83 tok/s, 1 Jan 2027) besides changing the answers.
 OLLAMA_DEFAULTS = {
     "temperature": 0.8, "top_k": 40, "top_p": 0.9, "min_p": 0.0, "typical_p": 1.0,
-    "repeat_penalty": 1.1, "repeat_last_n": 64, "presence_penalty": 0.0, "frequency_penalty": 0.0,
-    "seed": -1, "num_predict": -1,
+    "repeat_penalty": 1.0, "repeat_last_n": 64, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+    "seed": -1, "num_predict": -1, "num_keep": 4,
 }
 
 # Ollama option name -> llama-server request field (same in /v1/chat/completions and /completion)
@@ -63,6 +65,23 @@ def response_format(fmt) -> dict | None:
     if isinstance(fmt, dict):
         return {"type": "json_schema", "json_schema": {"name": "response", "schema": fmt}}
     raise ValueError(f"invalid format: {fmt!r}")
+
+
+def strict_schema(m: ModelConfig, req: dict) -> dict | None:
+    """The JSON schema to force from the first token, for a formatted answer without thinking, tools or
+    images; None keeps the request on /v1/chat/completions.
+
+    For response_format, llama-server's chat parser also accepts the JSON inside a ```json fence, and
+    Gemma takes the fence: 18 tokens instead of 13 for a short answer (1 Jan 2027). Ollama renders the
+    prompt and sends /completion with json_schema, whose grammar allows bare JSON only; so does this."""
+    fmt = req.get("format")
+    if fmt in (None, "") or req.get("tools") or wants_thinking(m, req.get("think")):
+        return None
+    if req.get("images") or any(x.get("images") for x in req.get("messages") or []):
+        return None
+    if fmt == "json":
+        return {"type": "object"}                   # Ollama's "json" grammar: an object at the root
+    return fmt if isinstance(fmt, dict) else None
 
 
 def think_kwargs(m: ModelConfig, think) -> dict:
@@ -167,7 +186,7 @@ def completion_body(m: ModelConfig, req: dict, *, stream: bool) -> dict:
     body.update(s)
     fmt = req.get("format")
     if fmt == "json":
-        body["json_schema"] = {}
+        body["json_schema"] = {"type": "object"}
     elif isinstance(fmt, dict):
         body["json_schema"] = fmt
     return body
