@@ -99,16 +99,17 @@ On the machine it runs as a systemd service, with Ollama kept on another port as
 
 ## Status
 
-The gateway and its tests are done (26 tests, against a stand-in llama-server that echoes what it
+The gateway and its tests are done (27 tests, against a stand-in llama-server that echoes what it
 receives). The A/B comparison against Ollama 0.40.3 on the real models (`bench/ab.py`: real client
 requests replayed greedily on both sides) ran on 1 January 2027, on an RTX 2080 Ti next to a
 desktop session:
 
 | | Ollama | llmgate, first run | llmgate now |
 |---|---|---|---|
-| median seconds per structured request | 7.81 | 36.2 | 7.27–7.49 |
-| decode through the API (tok/s) | 84.7 | 19.3 | 83.4 |
-| 4 concurrent requests, aggregate (tok/s) | 78.5 | 36.0 | 78.1 |
+| median seconds per structured request | 7.81 | 36.2 | 7.43 |
+| decode through the API (tok/s) | 84.7 | 19.3 | 91.1 |
+| 4 concurrent requests, aggregate (tok/s) | 78.5 | 36.0 | 84.2 |
+| prompt processing (tok/s) | 6007 | | 6911 |
 | tokens for a short structured answer | 13 | 18 | 13 |
 | schema-valid answers | 12/12 | 12/12 | 12/12 |
 | embedding cosine against Ollama's vectors | | ≥ 0.999994 | ≥ 0.999994 |
@@ -128,7 +129,8 @@ What closed the gap, in order:
   images now go through the model's template and `/completion` with `json_schema`, as Ollama does.
 - **Draft length.** A sweep (two prompts, greedy and sampled) found 2 drafted tokens 6–12 % faster
   than Ollama's 3 (84–90 against 76–83 tok/s directly on llama-server); 4 and 5 are slower, and q8_0
-  KV caches gain nothing. The A/B above ran with 3.
+  KV caches gain nothing. Through the gateway, 2 drafted tokens give 91.1 tok/s against Ollama's 84.7
+  (57 % of drafted tokens accepted, against 46 % with 3).
 
 Greedy answers are identical in 4 of 12 cases: the two builds are different llama.cpp versions, and
 long answers drift apart after a few hundred characters. Open: the switch-over.
