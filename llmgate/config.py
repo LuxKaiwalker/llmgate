@@ -32,6 +32,9 @@ class Config:
     port_base: int = 11500
     default_keep_alive: float | None = 300.0  # seconds; Ollama's default (5m); None = keep loaded
     load_timeout: float = 600.0
+    # VRAM llama-server's memory fit leaves free (-fitt). Its default of 1024 MiB moved 2 of gemma4's 48
+    # layers to the CPU next to the desktop's ~1.7 GB, which costs MTP its whole gain (80 -> 56 tok/s).
+    fit_target_mb: int = 512
     log_requests: bool = True
     models: dict[str, ModelConfig] = field(default_factory=dict)
 
@@ -80,6 +83,7 @@ def load(path: str | pathlib.Path) -> Config:
         port_base=int(g.get("port_base", 11500)),
         default_keep_alive=parse_duration(g.get("keep_alive", "5m")),
         load_timeout=float(g.get("load_timeout", 600)),
+        fit_target_mb=int(g.get("fit_target_mb", 512)),
         log_requests=bool(g.get("log_requests", True)),
     )
     for name, m in raw.get("models", {}).items():

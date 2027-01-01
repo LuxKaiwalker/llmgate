@@ -74,11 +74,26 @@ On the machine it runs as a systemd service, with Ollama kept on another port as
 
 ## Status
 
-The gateway and its tests are done (14 tests, against a stand-in llama-server that echoes what it
-receives). Not done yet: the A/B comparison against Ollama on the real models (`bench/ab.py`:
-real client requests replayed greedily on both sides, schema validity, embedding cosine against
-the vectors Ollama produced, vision, prompt and decode speed, four concurrent requests), and the
-switch-over. Results will be committed under `bench/` with the date.
+The gateway and its tests are done (16 tests, against a stand-in llama-server that echoes what it
+receives). The A/B comparison against Ollama 0.40.3 on the real models (`bench/ab.py`: real client
+requests replayed greedily on both sides) ran on 1 January 2027, on an RTX 2080 Ti next to a
+desktop session:
+
+| | Ollama | llmgate |
+|---|---|---|
+| median seconds per structured request | 7.81 | 8.28 |
+| decode through the API (tok/s) | 84.7 | 71.5 |
+| decode, llama-server directly, MTP draft on (tok/s) | 80.2–80.8 | 79.2–80.2 |
+| schema-valid answers | 12/12 | 12/12 |
+| embedding cosine against Ollama's vectors | | ≥ 0.999994 |
+| vision answer | identical | identical |
+
+Greedy answers are identical in 3 of 12 cases: the two builds are different llama.cpp versions.
+Two findings from the runs are fixed in the config: llama-server's memory fit keeps 1024 MiB free
+by default, which next to a desktop put 2 of gemma4's 48 layers on the CPU and cancelled the MTP
+draft's gain (`fit_target_mb = 512` now), and the gateway now reads the GPU/CPU layer split from
+llama-server's log and warns when a model is not fully on the GPU. Open: the gap between decode
+through the API and directly, and the switch-over.
 
 ## Licence
 

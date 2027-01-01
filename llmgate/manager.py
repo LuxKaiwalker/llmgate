@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import signal
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,8 @@ class Runner:
     load_seconds: float = 0.0
     idle: asyncio.Event = field(default_factory=asyncio.Event)
     log_task: asyncio.Task | None = None
+    gpu_layers: list[tuple[int, int]] = field(default_factory=list)  # (on the GPU, total) per model loaded
+                                                # (main, then draft), from llama-server's load log
 
     @property
     def base(self) -> str:
@@ -189,7 +192,9 @@ class Manager:
 
     def command(self, m: ModelConfig, port: int) -> list[str]:
         cmd = [self.cfg.llama_server, "--host", "127.0.0.1", "--port", str(port), "-m", str(m.gguf),
-               "--alias", m.name, "--no-webui", "--metrics"]
+               "--alias", m.name, "--no-webui", "--metrics",
+               # -lv 4: llama.cpp's own load log (the GPU/CPU layer split) and draft acceptance per request
+               "-lv", "4", "-fitt", str(self.cfg.fit_target_mb)]
         if m.mmproj:
             cmd += ["--mmproj", str(m.mmproj)]
         if m.draft:
@@ -232,25 +237,23 @@ class Manager:
         return r
 
     async def _check_fit(self, r: Runner):
-        """Warn when llama-server's memory fit left part of the weights in system RAM: everything still
-        works, but several times slower, and that should never be silent."""
-        if self.free_mb is not gpu_free_mb:          # tests: no real GPU
-            return
-        on_gpu = (await gpu_mem_by_pid()).get(r.proc.pid)
-        try:
-            weights = sum(p.stat().st_size for p in (r.cfg.gguf, r.cfg.mmproj, r.cfg.draft) if p) // 2**20
-        except OSError:
-            return
-        if on_gpu is not None and on_gpu < weights:
-            log.warning("%s is only partly on the GPU (%d MiB on the GPU, weights %d MiB): the rest runs from "
-                        "system RAM on the CPU. Free VRAM at load was too low, or -c/-np ask for too much.",
-                        r.cfg.name, on_gpu, weights)
+        """Warn when llama-server's memory fit left layers in system RAM: everything still works, but
+        slower (two of 48 layers on the CPU took gemma4 from 80 to 56 tok/s with MTP), and that should
+        never be silent. llama-server reports the split itself ("offloaded 47/49 layers to GPU")."""
+        split = ", ".join(f"{a} of {b}" for a, b in r.gpu_layers)
+        if any(a < b for a, b in r.gpu_layers):
+            log.warning("%s is only partly on the GPU (layers on the GPU: %s; the rest runs on the CPU from "
+                        "system RAM). Free VRAM at load was too low, or -c/-np ask for too much.", r.cfg.name, split)
+        elif r.gpu_layers:
+            log.info("%s is fully on the GPU (layers: %s)", r.cfg.name, split)
 
     async def _pipe_log(self, r: Runner):
         tag = r.cfg.name
         assert r.proc and r.proc.stdout
         async for line in r.proc.stdout:
             s = line.decode(errors="replace").rstrip()
+            if mo := _OFFLOADED.search(s):
+                r.gpu_layers.append((int(mo[1]), int(mo[2])))
             if s and not _noise(s):
                 logging.getLogger("llmgate.server." + tag).info("%s", s)
 
@@ -297,9 +300,19 @@ class Manager:
                         await self._stop(r, "idle (keep_alive expired)")
 
 
+_OFFLOADED = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
+
+
 def _noise(line: str) -> bool:
     """Per-request lines from llama-server that would flood the journal (the gateway logs requests itself)."""
+    if "draft acceptance" in line:
+        return False
     return any(s in line for s in ("log_server_r: request", "update_slots:", "slot update_slots",
                                    "slot launch_slot_", "slot print_timing", "slot release",
                                    "srv  params_from_", "get_availabl", "prompt eval time", "       eval time",
-                                   "      total time", "slot get_availabl", "srv  log_server_r"))
+                                   "      total time", "slot get_availabl", "srv  log_server_r",
+                                   # -lv 4: the GGUF metadata dump and per-request sampler/cache details
+                                   "llama_model_loader: - kv", "sharing with layer", "print_info:",
+                                   "slot init_sampler", "memory_seq_rm", "new prompt, n_ctx_slot",
+                                   "srv  server_strea", "find_better", "- prompt with length",
+                                   "graphs reused", "graph reallocs", "acc per pos")) or line.startswith(" ")
