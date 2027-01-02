@@ -113,7 +113,7 @@ On the machine it runs as a systemd service, with Ollama kept on another port as
 
 ## Status
 
-The gateway and its tests are done (32 tests, against a stand-in llama-server that echoes what it
+The gateway and its tests are done (34 tests, against a stand-in llama-server that echoes what it
 receives). The A/B comparison against Ollama 0.40.3 on the real models (`bench/ab.py`: real client
 requests replayed greedily on both sides) ran on 1 January 2027, on an RTX 2080 Ti next to a
 desktop session:
@@ -147,7 +147,45 @@ What closed the gap, in order:
   (57 % of drafted tokens accepted, against 46 % with 3).
 
 Greedy answers are identical in 4 of 12 cases: the two builds are different llama.cpp versions, and
-long answers drift apart after a few hundred characters. Open: the switch-over.
+long answers drift apart after a few hundred characters. The machine switched from Ollama to
+llmgate on 1 January 2027; Ollama stayed on another port as a fallback and got no traffic.
+
+Further tuning on the same machine (2 January 2027, directly on llama-server):
+
+| Change | Result | Kept |
+|---|---|---|
+| q8_0 KV cache, Qwen 2.5 14B | 41 of 49 layers on the GPU instead of 36: 18 instead of 12 tok/s, same answers | yes |
+| q8_0 KV cache, Qwen 2.5 7B | fully on the GPU either way: 416 MiB less, 4 % slower | no |
+| `-ub 1024` (gemma4) | prompts 3–6 % faster, 250 MiB more VRAM | no |
+| `-ub 2048` (gemma4) | 3 layers spill to the CPU: decoding 40 % slower | no |
+| 2 slots (gemma4) | 2 layers spill: 68 instead of 91 tok/s, two clients 81 instead of 89 in total | no |
+| `--cache-reuse 256` (Qwen) | no change: the prompt cache already reuses a shared system prompt | no |
+| cold load (gemma4) | 9–13 s from disk, 4 s from the page cache | (swappiness) |
+
+## Bigger models: experts in system RAM
+
+Mixture-of-experts models larger than the card run with llama-server's memory fit, which keeps the
+attention and shared weights on the GPU and moves expert tensors to system RAM (`--n-cpu-moe` by hand
+was never faster). The gateway's load log says how much of a model sits in RAM.
+
+| Model | Decode (tok/s) | Prompt (tok/s) | Load |
+|---|---|---|---|
+| gemma4:12b (dense, fully on the GPU) | 91 | ~1450 | 4–13 s |
+| gemma4:26b (Gemma 4 26B-A4B, MTP draft) | 48 | 735 | 15 s |
+| gpt-oss:20b | 62–64 | 1740 | 5–13 s |
+
+Speaker attribution in novels (who says each line, hand-labelled excerpts: Pride and Prejudice 1–3,
+A Scandal in Bohemia, Alice in Wonderland 7), the hardest structured task on this machine:
+
+| Model | Pride and Prejudice | Scandal in Bohemia | Alice |
+|---|---|---|---|
+| gemma4:12b | 97.4 % | 93.8 % | 96.7 % |
+| gemma4:26b | 98.3 % | 93.1 % | 96.7 % |
+| gpt-oss:20b | 79.1 % | 62.7 % | 96.1 % |
+
+So the bigger models stay available but are not the default. gpt-oss reasons before every answer
+(`always_thinks = true`): its formatted answers stay on the chat endpoint, whose parser constrains
+only the final answer; a grammar from the first token cut its reasoning off.
 
 ## Licence
 
