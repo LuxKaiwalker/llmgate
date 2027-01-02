@@ -6,6 +6,7 @@ import pathlib
 import re
 import tomllib
 from dataclasses import dataclass, field
+from . import quiet
 
 
 @dataclass
@@ -45,6 +46,9 @@ class Config:
     # and how long the gateway keeps it at least before giving the GPU to a job waiting for it
     gpu_lock: pathlib.Path | None = None
     gpu_lock_min_hold: float = 30.0
+    # nightly window (local time) in which the gateway keeps the GPU lock so batch GPU jobs wait, and
+    # refuses requests marked as batch (see quiet.py); None = no quiet hours
+    quiet_hours: tuple[int, int] | None = None
     models: dict[str, ModelConfig] = field(default_factory=dict)
 
     def resolve(self, name: str | None) -> ModelConfig | None:
@@ -98,6 +102,7 @@ def load(path: str | pathlib.Path) -> Config:
         gpu_lock=pathlib.Path(lock).expanduser() if (lock := os.environ.get("LLMGATE_GPU_LOCK")
                                                       or g.get("gpu_lock")) else None,
         gpu_lock_min_hold=parse_duration(g.get("gpu_lock_min_hold", "30s")) or 0.0,
+        quiet_hours=quiet.parse(os.environ.get("LLMGATE_QUIET_HOURS", g.get("quiet_hours"))),
     )
     for name, m in raw.get("models", {}).items():
         cname = canonical(name)

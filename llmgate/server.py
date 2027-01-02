@@ -9,6 +9,7 @@ import time
 import aiohttp
 from aiohttp import web
 
+from . import quiet
 from . import ollama as ol
 from . import origins
 from .config import Config, ModelConfig, parse_duration
@@ -444,7 +445,23 @@ class Gateway:
              "in_flight": r.in_flight, "load_s": round(r.load_seconds, 1),
              "expires_in_s": None if r.expires_at is None else round(r.expires_at - now, 1),
              "keep_forever": r.keep_forever, "cpu_only": r.cpu_only} for r in self.mgr.runners.values()],
-            "gpu_lock": self.mgr.gpu.status() if self.mgr.gpu else None})
+            "gpu_lock": self.mgr.gpu.status() if self.mgr.gpu else None,
+            "quiet_hours": {"window": quiet.fmt(self.cfg.quiet_hours), "active": self.mgr.quiet_active(),
+                            "holding_lock": self.mgr.quiet and bool(self.mgr.gpu and self.mgr.gpu.held)}})
+
+    @web.middleware
+    async def quiet_hours(self, request, handler):
+        """Requests marked `X-LLMgate-Class: batch` wait for the end of quiet hours: 503 with
+        Retry-After (the seconds until the window closes). Unmarked requests are served."""
+        w = self.cfg.quiet_hours
+        if (w and request.headers.get(quiet.BATCH_HEADER, "").strip().lower() == "batch"
+                and (request.path.startswith(("/api/chat", "/api/generate", "/api/embed", "/v1/")))
+                and self.mgr.quiet_active()):
+            left = quiet.seconds_left(w, self.mgr.clock())
+            resp = err(503, f"quiet hours ({quiet.fmt(w)}): batch requests wait until {quiet.fmt(w)[-5:]}")
+            resp.headers["Retry-After"] = str(left)
+            return resp
+        return await handler(request)
 
     async def unsupported(self, request):
         return err(501, "models are managed by llmgate's config file, not through this API")
@@ -452,7 +469,8 @@ class Gateway:
     # ------------------------------------------------------------ app
     def app(self) -> web.Application:
         a = web.Application(client_max_size=256 * 1024 * 1024, middlewares=[
-            origins.middleware(origins.allowed_origins(self.cfg.origins), origins.is_loopback(self.cfg.listen_host))])
+            origins.middleware(origins.allowed_origins(self.cfg.origins), origins.is_loopback(self.cfg.listen_host)),
+            self.quiet_hours])
         a.on_response_prepare.append(origins.on_prepare)
         a.add_routes([
             web.get("/", self.root),            # aiohttp answers HEAD for GET routes

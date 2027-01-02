@@ -25,6 +25,8 @@ origins = []                           # web pages allowed besides localhost/127
 # gpu_lock = "/path/to/gpu.lock"       # the lock file other GPU jobs flock (README: sharing the GPU);
                                        # this machine sets it with LLMGATE_GPU_LOCK in the service unit
 gpu_lock_min_hold = "30s"              # then the GPU goes to a job waiting for the lock, between requests
+quiet_hours = "22:00-07:00"            # local time: the gateway keeps the GPU lock so batch GPU jobs wait, and
+                                       # answers requests marked "X-LLMgate-Class: batch" with 503 + Retry-After
 
 [models."gemma4:12b"]
 gguf = "gemma4-12b.a.gguf"

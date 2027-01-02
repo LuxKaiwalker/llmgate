@@ -126,3 +126,72 @@ time.sleep(4)
         assert (await asyncio.wait_for(task, 20)).status == 200   # still served once the holder is done
     finally:
         holder.wait(10)
+
+
+# ------------------------------------------------------------ quiet hours
+from llmgate import quiet  # noqa: E402
+
+
+def test_quiet_window_parsing():
+    w = quiet.parse("22:00-07:00")
+    assert w == (1320, 420) and quiet.fmt(w) == "22:00-07:00"
+    assert quiet.active(w, 23 * 60) and quiet.active(w, 3 * 60) and quiet.active(w, 22 * 60)
+    assert not quiet.active(w, 7 * 60) and not quiet.active(w, 12 * 60)
+    assert quiet.active((60, 120), 90) and not quiet.active((60, 120), 130)
+    assert quiet.seconds_left(w, 6 * 60 + 59) == 61
+    assert quiet.parse("") is None and quiet.parse(None) is None
+    with pytest.raises(ValueError):
+        quiet.parse("22-7")
+
+
+@pytest.fixture
+async def qgw(tmp_path):
+    cfg = make_cfg(tmp_path, port_base=19640)
+    cfg.gpu_lock, cfg.gpu_lock_min_hold = tmp_path / "gpu.lock", 0.0
+    cfg.quiet_hours = (1320, 420)
+    cfg.models["nomic-embed-text:latest"].gpu_lock = False
+    clock = {"m": 12 * 60.0}
+
+    async def free_mb():
+        return 11000
+    g = Gateway(cfg, Manager(cfg, free_mb=free_mb, clock=lambda: clock["m"]))
+    client = TestClient(TestServer(g.app()))
+    await client.start_server()
+    yield g, client, cfg.gpu_lock, clock
+    await client.close()
+
+
+async def test_quiet_hours_keep_the_lock_from_batch_jobs(qgw):
+    g, c, lock, clock = qgw
+    await asyncio.sleep(1.5)
+    assert not g.mgr.gpu.held                           # daytime: nothing loaded, lock free
+    clock["m"] = 23 * 60.0
+    await wait_for(lambda: g.mgr.gpu.held)              # the window opens: the gateway takes the lock
+    job = subprocess.Popen(["flock", str(lock), "-c", "true"])   # a batch GPU job waits for it
+    try:
+        await asyncio.sleep(2.5)
+        assert job.poll() is None                        # ... and keeps waiting
+        assert (await c.post("/api/chat", json=CHAT)).status == 200     # requests are still served
+        await asyncio.sleep(1.5)
+        assert job.poll() is None and g.mgr.gpu.held    # not given away between requests either
+        st = await (await c.get("/gateway/status")).json()
+        assert st["quiet_hours"] == {"window": "22:00-07:00", "active": True, "holding_lock": True}
+        clock["m"] = 7 * 60 + 1.0                        # morning: the waiting job gets the GPU
+        await asyncio.get_running_loop().run_in_executor(None, job.wait, 15)
+        assert job.returncode == 0 and "gemma4:12b" not in g.mgr.runners
+    finally:
+        job.kill()
+
+
+async def test_quiet_hours_refuse_batch_requests(qgw):
+    g, c, lock, clock = qgw
+    batch = {quiet.BATCH_HEADER: "batch"}
+    clock["m"] = 6 * 60 + 30.0
+    r = await c.post("/api/chat", json=CHAT, headers=batch)
+    assert r.status == 503 and r.headers["Retry-After"] == str(30 * 60 + 1)
+    assert "quiet hours" in (await r.json())["error"]
+    r = await c.post("/v1/chat/completions", json={"model": "gemma4:12b", "messages": []}, headers=batch)
+    assert r.status == 503
+    assert (await c.post("/api/embed", json={"model": "nomic-embed-text", "input": "x"})).status == 200
+    clock["m"] = 8 * 60.0
+    assert (await c.post("/api/chat", json=CHAT, headers=batch)).status == 200

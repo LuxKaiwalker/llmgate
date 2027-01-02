@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 import aiohttp
 
 from .config import Config, ModelConfig
+from . import quiet
 from .gpulock import GpuLock, _cmd, tree
 
 log = logging.getLogger("llmgate.manager")
@@ -96,7 +97,7 @@ async def gpu_mem_by_pid() -> dict[int, int]:
 
 
 class Manager:
-    def __init__(self, cfg: Config, *, free_mb=gpu_free_mb):
+    def __init__(self, cfg: Config, *, free_mb=gpu_free_mb, clock=quiet.local_minute):
         self.cfg = cfg
         self.runners: dict[str, Runner] = {}
         self.lock = asyncio.Lock()
@@ -111,6 +112,9 @@ class Manager:
         self._yielded = asyncio.Event()             # set while not giving the GPU away
         self._yielded.set()
         self._wait_warned = False
+        self.clock = clock                          # local minute of the day (tests replace it)
+        self.quiet = False                          # inside quiet hours: keep the GPU lock, give it to nobody
+        self._quiet_acquire: asyncio.Task | None = None
         self._reaper: asyncio.Task | None = None
         self.ports = {m: cfg.port_base + i for i, m in enumerate(sorted(cfg.models))}
 
@@ -127,6 +131,8 @@ class Manager:
     async def close(self):
         if self._reaper:
             self._reaper.cancel()
+        if self._quiet_acquire:
+            self._quiet_acquire.cancel()
         for r in list(self.runners.values()):
             await self._stop(r, "gateway shutting down")
         if self.gpu is not None:
@@ -339,6 +345,7 @@ class Manager:
 
     async def reap(self, now: float | None = None):
         now = time.monotonic() if now is None else now
+        self._quiet_tick()
         if self.gpu is not None and self.gpu.held:
             await self._share_gpu(now)
         elif self.gpu is not None:
@@ -354,6 +361,33 @@ class Manager:
                     if r.in_flight == 0 and r.expires_at is not None and now >= r.expires_at:
                         await self._stop(r, "idle (keep_alive expired)")
 
+
+    def quiet_active(self) -> bool:
+        return quiet.active(self.cfg.quiet_hours, self.clock())
+
+    def _quiet_tick(self):
+        """Quiet hours open: take the GPU lock (behind whoever holds it) and keep it, so batch GPU jobs
+        that flock it wait until the window closes; requests to the gateway keep working. Closed: the
+        lock goes back to the normal rules (released when no loaded model needs it)."""
+        if self.gpu is None or self.cfg.quiet_hours is None:
+            return
+        q = self.quiet_active()
+        if q != self.quiet:
+            self.quiet = q
+            w = quiet.fmt(self.cfg.quiet_hours)
+            if q:
+                log.info("quiet hours (%s): holding %s so batch GPU jobs wait until %s", w, self.gpu.path, w[-5:])
+                self._yielded.set()                 # a hand-off in progress ends: requests go on
+            else:
+                log.info("quiet hours (%s) over: the GPU lock follows the normal rules again", w)
+        if q and not self.gpu.held and (self._quiet_acquire is None or self._quiet_acquire.done()):
+            self._quiet_acquire = asyncio.create_task(self._quiet_take())
+
+    async def _quiet_take(self):
+        try:
+            await self.gpu.acquire()
+        except Exception:                          # noqa: BLE001 - tried again on the next tick
+            log.exception("quiet hours: could not take %s", self.gpu.path)
 
     async def _check_lock_wait(self, now: float):
         """Warn once per wait when requests have waited LOCK_WAIT_WARN_S for a lock whose holder (and its
@@ -378,6 +412,8 @@ class Manager:
         once the gateway has held it gpu_lock_min_hold (so two polite jobs do not hand it back and forth
         on every request): new requests queue, the models unload once their requests finish, then the
         gateway waits behind that job for the lock again."""
+        if self.quiet:
+            return                                  # kept all night, given to nobody
         locked = [r for r in self.runners.values() if self.needs_lock(r.cfg)]
         if not locked and self._gpu_pending == 0:
             self.gpu.release("no loaded model needs the GPU")
