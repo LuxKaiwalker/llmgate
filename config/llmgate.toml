@@ -47,6 +47,37 @@ args = ["-c", "8192", "-np", "1", "-fa", "on", "-b", "512", "-ub", "512", "-cram
         "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-draft-backend-sampling"]
 details = { family = "gemma4", families = ["gemma4"], parameter_size = "11.9B", quantization_level = "Q4_K_M", context_length = 262144, embedding_length = 3840, digest = "6114515d63c1" }
 
+[models."gemma4:26b"]
+# Gemma 4 26B-A4B (mixture of experts, 4B active of 26B), unsloth UD-Q4_K_M + ggml-org's MTP head and
+# F16 projector. 17 GB does not fit in 11: llama-server's memory fit (-fitt) keeps the attention and
+# shared weights on the GPU and moves experts to system RAM. Measured 2 Jan 2027 (direct server): 48 tok/s
+# decode with the MTP draft (59 % accepted), 735 tok/s prompt; 42 without the draft. Manual --n-cpu-moe
+# only fits from 20 layers and is no faster than the fit. The projector stays in RAM (--no-mmproj-offload):
+# its 1.2 GB on the GPU would push more experts to the CPU for every request, not only for images.
+gguf = "gemma4-26b-a4b.gguf"
+mmproj = "gemma4-26b-a4b.mmproj.gguf"
+draft = "gemma4-26b-a4b.mtp.gguf"
+capabilities = ["completion", "vision", "tools", "thinking"]
+defaults = { temperature = 1.0, top_k = 64, top_p = 0.95 }
+think_default = true
+vram_mb = 9000
+args = ["-c", "8192", "-np", "1", "-fa", "on", "-b", "512", "-ub", "512", "-cram", "0", "--poll", "0",
+        "--no-mmproj-offload", "--reasoning-format", "deepseek",
+        "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-draft-backend-sampling"]
+details = { family = "gemma4", families = ["gemma4"], parameter_size = "25.8B", quantization_level = "Q4_K_M", context_length = 262144, embedding_length = 2816, digest = "f2c28b3dc477" }
+
+[models."gpt-oss:20b"]
+# OpenAI gpt-oss-20b (mixture of experts, 3.6B active of 21B), ggml-org MXFP4. 12 GB: the memory fit
+# moves a few experts to system RAM. Measured 2 Jan 2027 (direct server): 62-64 tok/s decode, 1740 tok/s
+# prompt (faster than gemma4:12b at reading long prompts); --n-cpu-moe 8: 58, 12: 45. Always reasons
+# (harmony format); llama-server returns the reasoning separately.
+gguf = "gpt-oss-20b-mxfp4.gguf"
+capabilities = ["completion", "tools", "thinking"]
+defaults = { temperature = 1.0, top_p = 1.0 }
+vram_mb = 9000
+args = ["-c", "8192", "-np", "1", "-fa", "on", "-b", "2048", "-ub", "512", "-cram", "0", "--poll", "0"]
+details = { family = "gpt-oss", families = ["gpt-oss"], parameter_size = "20.9B", quantization_level = "MXFP4", context_length = 131072, embedding_length = 2880, digest = "27cd6c432c76" }
+
 [models."nomic-embed-text"]
 kind = "embed"
 gguf = "nomic-embed-text-f16.gguf"
