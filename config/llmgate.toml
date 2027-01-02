@@ -74,6 +74,7 @@ details = { family = "gemma4", families = ["gemma4"], parameter_size = "25.8B", 
 gguf = "gpt-oss-20b-mxfp4.gguf"
 capabilities = ["completion", "tools", "thinking"]
 defaults = { temperature = 1.0, top_p = 1.0 }
+always_thinks = true            # 2 Jan: strict JSON from the first token cut its reasoning off (audiobook analysis failed)
 vram_mb = 9000
 args = ["-c", "8192", "-np", "1", "-fa", "on", "-b", "2048", "-ub", "512", "-cram", "0", "--poll", "0"]
 details = { family = "gpt-oss", families = ["gpt-oss"], parameter_size = "20.9B", quantization_level = "MXFP4", context_length = 131072, embedding_length = 2880, digest = "27cd6c432c76" }

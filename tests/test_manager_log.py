@@ -19,3 +19,22 @@ def test_partial_offload_of_main_model_warns_even_if_draft_fits(caplog):
     r.gpu_layers = [(16, 49), (5, 5)]
     asyncio.run(Manager(Config())._check_fit(r))
     assert "only partly on the GPU" in caplog.text and "16 of 49" in caplog.text
+
+
+def test_moe_experts_in_ram_are_reported(caplog):
+    import asyncio
+    import logging
+    from llmgate.config import Config, ModelConfig
+    from llmgate.manager import _BUFFER, Manager, Runner
+    caplog.set_level(logging.INFO, logger="llmgate.manager")
+    m = _BUFFER.search("0.04.831.589 I load_tensors:   CPU_Mapped model buffer size =   748.00 MiB")
+    assert m and m[1] == "CPU_Mapped" and float(m[2]) == 748.0
+    assert _BUFFER.search("load_tensors:        CUDA0 model buffer size =  6750.94 MiB")[1] == "CUDA0"
+    r = Runner(cfg=ModelConfig(name="big:latest", gguf=None), port=1)
+    r.gpu_layers, r.weights_mb = [(31, 31)], {"CPU": 8800.0, "GPU": 7900.0}
+    asyncio.run(Manager(Config())._check_fit(r))
+    assert "in system RAM (MoE experts)" in caplog.text and "fully on the GPU" not in caplog.text
+    caplog.clear()
+    r.weights_mb = {"CPU": 1061.0, "GPU": 6751.0}                  # gemma4:12b: embeddings only
+    asyncio.run(Manager(Config())._check_fit(r))
+    assert "fully on the GPU" in caplog.text

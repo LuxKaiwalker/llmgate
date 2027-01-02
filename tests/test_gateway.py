@@ -108,6 +108,26 @@ async def test_schema_with_thinking_stays_on_chat(gw):
     assert b["chat_template_kwargs"] == {"enable_thinking": True}
 
 
+async def test_a_model_that_always_thinks_keeps_formatted_answers_on_chat(gw):
+    """gpt-oss reasons before every answer: a grammar from the first token cut that off, so its formatted
+    answers stay on /v1/chat/completions, and think false asks for low effort."""
+    g, c = gw
+    m = g.cfg.resolve("qwen2.5:7b-instruct")
+    m.always_thinks = True
+    try:
+        schema = {"type": "object"}
+        r = await c.post("/api/chat", json={"model": "qwen2.5:7b-instruct", "stream": False, "think": False,
+                                             "format": schema, "messages": [{"role": "user", "content": "U"}]})
+        b = inner(await r.json())
+        assert b["response_format"] == {"type": "json_schema", "json_schema": {"name": "response", "schema": schema}}
+        assert b["chat_template_kwargs"] == {"reasoning_effort": "low"}
+        r = await c.post("/api/chat", json={"model": "qwen2.5:7b-instruct", "stream": False, "think": "high",
+                                             "messages": [{"role": "user", "content": "U"}]})
+        assert inner(await r.json())["chat_template_kwargs"] == {"reasoning_effort": "high"}
+    finally:
+        m.always_thinks = False
+
+
 async def test_strict_streams_and_json_format(gw):
     g, c = gw
     r = await c.post("/api/generate", json={"model": "gemma4:12b", "format": "json", "think": False, "prompt": "P"})

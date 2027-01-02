@@ -57,6 +57,7 @@ class Runner:
     idle: asyncio.Event = field(default_factory=asyncio.Event)
     log_task: asyncio.Task | None = None
     cpu_only: bool = False                    # started without the GPU (too little free VRAM)
+    weights_mb: dict[str, float] = field(default_factory=dict)   # "CPU"/"GPU" -> model buffers, from the load log
     gpu_layers: list[tuple[int, int]] = field(default_factory=list)  # (on the GPU, total) per model loaded
                                                 # (main, then draft), from llama-server's load log
 
@@ -304,6 +305,11 @@ class Manager:
         if any(a < b for a, b in r.gpu_layers):
             log.warning("%s is only partly on the GPU (layers on the GPU: %s; the rest runs on the CPU from "
                         "system RAM). Free VRAM at load was too low, or -c/-np ask for too much.", r.cfg.name, split)
+        elif r.gpu_layers and r.weights_mb.get("CPU", 0) > RAM_WEIGHTS_NOTE_MB:
+            # every layer is "on the GPU", but the memory fit moved expert tensors of a mixture-of-experts
+            # model to system RAM: expected for models larger than the card, and slower than all on the GPU
+            log.info("%s: layers on the GPU (%s), %.1f GB of its weights in system RAM (MoE experts), %.1f GB on "
+                     "the GPU", r.cfg.name, split, r.weights_mb["CPU"] / 1024, r.weights_mb.get("GPU", 0) / 1024)
         elif r.gpu_layers:
             log.info("%s is fully on the GPU (layers: %s)", r.cfg.name, split)
 
@@ -314,6 +320,9 @@ class Manager:
             s = line.decode(errors="replace").rstrip()
             if mo := _OFFLOADED.search(s):
                 r.gpu_layers.append((int(mo[1]), int(mo[2])))
+            elif mo := _BUFFER.search(s):
+                where = "CPU" if mo[1].startswith("CPU") else "GPU"
+                r.weights_mb[where] = r.weights_mb.get(where, 0.0) + float(mo[2])
             if s and not _noise(s):
                 logging.getLogger("llmgate.server." + tag).info("%s", s)
 
@@ -476,6 +485,8 @@ def gpuq_owner_waiting(waiters: list[int]) -> str | None:
 
 
 _OFFLOADED = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
+_BUFFER = re.compile(r"(CPU_Mapped|CPU|CUDA\d+) model buffer size = +([\d.]+) MiB")
+RAM_WEIGHTS_NOTE_MB = 2048      # token embeddings and the like stay in RAM anyway (gemma4:12b: about 1.1 GB)
 
 
 def _noise(line: str) -> bool:

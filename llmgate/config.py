@@ -22,6 +22,8 @@ class ModelConfig:
     capabilities: list[str] = field(default_factory=list)
     vram_mb: int = 0                   # expected VRAM when fully offloaded (for eviction decisions)
     think_default: bool | None = None  # chat_template_kwargs.enable_thinking when a request sends no "think"
+    always_thinks: bool = False        # reasons before every answer (gpt-oss): think false = low effort, formatted
+                                       # answers stay on the chat endpoint, whose parser constrains the final part only
     system: str | None = None          # default system prompt (Ollama Modelfile SYSTEM), used when none is sent
     details: dict = field(default_factory=dict)          # /api/tags "details" (family, parameter_size, ...)
     gpu_lock: bool = True              # hold the shared GPU lock while loaded (off for small models that fit
@@ -120,6 +122,7 @@ def load(path: str | pathlib.Path) -> Config:
             vram_mb=int(m.get("vram_mb", 0)),
             gpu_lock=bool(m.get("gpu_lock", True)),
             think_default=m.get("think_default"),
+            always_thinks=bool(m.get("always_thinks", False)),
             system=m.get("system"),
             details=dict(m.get("details", {})),
         )

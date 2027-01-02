@@ -75,8 +75,9 @@ def strict_schema(m: ModelConfig, req: dict) -> dict | None:
     Gemma takes the fence: 18 tokens instead of 13 for a short answer (1 Jan 2027). Ollama renders the
     prompt and sends /completion with json_schema, whose grammar allows bare JSON only; so does this."""
     fmt = req.get("format")
-    if fmt in (None, "") or req.get("tools") or wants_thinking(m, req.get("think")):
-        return None
+    if fmt in (None, "") or req.get("tools") or m.always_thinks or wants_thinking(m, req.get("think")):
+        return None                                 # always_thinks: a grammar from the first token would
+                                                    # swallow the reasoning (gpt-oss: answers cut off, junk)
     if req.get("images") or any(x.get("images") for x in req.get("messages") or []):
         return None
     if fmt == "json":
@@ -86,6 +87,10 @@ def strict_schema(m: ModelConfig, req: dict) -> dict | None:
 
 def think_kwargs(m: ModelConfig, think) -> dict:
     """Ollama `think` (bool, or "low"/"medium"/"high") -> chat template kwargs."""
+    if m.always_thinks:                             # it cannot skip reasoning; false asks for as little as possible
+        if isinstance(think, str):
+            return {"reasoning_effort": think}
+        return {"reasoning_effort": "low"} if think is False else {}
     if think is None:
         think = m.think_default
     if think is None:
@@ -242,6 +247,8 @@ def chat_message(oa_msg: dict, *, want_thinking: bool) -> dict:
 
 
 def wants_thinking(m: ModelConfig, think) -> bool:
+    if m.always_thinks:                             # Ollama returns gpt-oss's reasoning unless think is false
+        return think is not False
     t = m.think_default if think is None else think
     return bool(t)
 
