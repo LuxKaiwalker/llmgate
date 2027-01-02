@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import pathlib
 import sys
 import time
@@ -199,6 +200,24 @@ async def test_swap_evicts_idle_model_when_vram_short(gw):
     g.mgr._stop = stop
     await c.post("/api/generate", json={"model": "qwen2.5:7b-instruct", "prompt": "x", "stream": False})
     assert set(g.mgr.runners) == {"qwen2.5:7b-instruct:latest"} or set(g.mgr.runners) == {"qwen2.5:7b-instruct"}
+
+
+async def test_nearly_full_gpu_runs_the_model_on_the_cpu(gw, caplog):
+    """Another process holds almost all VRAM: llama-server would exit on cudaMalloc, so the model
+    runs on the CPU (as Ollama did), and with enough room it goes on the GPU again."""
+    g, c = gw
+    caplog.set_level(logging.INFO, logger="llmgate.manager")
+    g.free["mb"] = 250
+    r = await c.post("/api/embed", json={"model": "nomic-embed-text", "input": "x"})
+    assert r.status == 200
+    loads = [x.getMessage() for x in caplog.records if x.getMessage().startswith("loading nomic-embed-text")]
+    assert any("on the CPU only" in x for x in loads) and loads[-1].endswith("-dev none")
+    await c.post("/api/embed", json={"model": "nomic-embed-text", "input": "x", "keep_alive": 0})
+    await g.mgr.unload(g.cfg.resolve("nomic-embed-text"))
+    caplog.clear()
+    g.free["mb"] = 11000
+    assert (await c.post("/api/embed", json={"model": "nomic-embed-text", "input": "x"})).status == 200
+    assert not any("-dev none" in x.getMessage() for x in caplog.records)
 
 
 async def test_busy_model_is_not_evicted(gw):

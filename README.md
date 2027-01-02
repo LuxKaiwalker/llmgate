@@ -20,7 +20,9 @@ that contract exactly, so no client changes:
   (default 5 min, the latest request's value wins, `0` unloads right after, negative keeps it);
   idle models are evicted least-recently-used to make room; a model with requests in flight is never
   unloaded; and GPU memory held by any other process is never touched (what does not fit is left to
-  llama-server's memory fit, which keeps the rest in system RAM, as Ollama does).
+  llama-server's memory fit, which keeps the rest in system RAM, as Ollama does; when less than
+  `fit_target_mb` + 256 MiB is free, the model runs on the CPU only, since even its compute buffers
+  would not fit).
 
 ## What it translates
 
@@ -99,7 +101,7 @@ On the machine it runs as a systemd service, with Ollama kept on another port as
 
 ## Status
 
-The gateway and its tests are done (27 tests, against a stand-in llama-server that echoes what it
+The gateway and its tests are done (28 tests, against a stand-in llama-server that echoes what it
 receives). The A/B comparison against Ollama 0.40.3 on the real models (`bench/ab.py`: real client
 requests replayed greedily on both sides) ran on 1 January 2027, on an RTX 2080 Ti next to a
 desktop session:

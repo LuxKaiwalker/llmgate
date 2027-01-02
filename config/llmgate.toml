@@ -49,7 +49,7 @@ details = { family = "gemma4", families = ["gemma4"], parameter_size = "11.9B", 
 kind = "embed"
 gguf = "nomic-embed-text-f16.gguf"
 vram_mb = 600
-gpu_lock = false                # 0.6 GB fits next to any GPU job: never waits behind the lock
+gpu_lock = false                # 0.6 GB: never waits behind the lock; runs on the CPU when a GPU job leaves no room
 # nomic-bert's trained context is 2048 tokens; one batch must hold a whole input
 args = ["--embedding", "--pooling", "mean", "-c", "8192", "-b", "2048", "-ub", "2048", "-np", "4", "-kvu"]
 details = { family = "nomic-bert", families = ["nomic-bert"], parameter_size = "137M", quantization_level = "F16", context_length = 2048, embedding_length = 768, digest = "0a109f422b47" }

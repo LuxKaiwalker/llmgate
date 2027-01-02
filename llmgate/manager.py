@@ -30,6 +30,7 @@ from .gpulock import GpuLock, _cmd, tree
 log = logging.getLogger("llmgate.manager")
 
 VRAM_MARGIN_MB = 300
+MIN_GPU_MB = 256        # less free VRAM than fit_target_mb + this: the model runs on the CPU only
 LOCK_WAIT_WARN_S = 600.0                       # see Manager._check_lock_wait
 
 
@@ -183,8 +184,8 @@ class Manager:
                 return r
             if r:                                   # died: clean up and load again
                 await self._stop(r, "runner exited")
-            await self._make_room(m)
-            return await self._load(m)
+            free = await self._make_room(m)
+            return await self._load(m, cpu_only=free is not None and free < self.cfg.fit_target_mb + MIN_GPU_MB)
 
     async def unload(self, m: ModelConfig):
         """keep_alive 0 with an empty prompt: unload now, once idle."""
@@ -197,14 +198,16 @@ class Manager:
                     await self._stop(r, "unload requested")
 
     # ------------------------------------------------------------ loading
-    async def _make_room(self, m: ModelConfig):
+    async def _make_room(self, m: ModelConfig) -> int | None:
+        """Free VRAM for m by unloading our idle models. Returns None when m fits, else the free MiB
+        left (memory held by other processes)."""
         need = m.vram_mb
         if not need:
-            return
+            return None
         while True:
             free = await self.free_mb()
             if free is None or free >= need + VRAM_MARGIN_MB:
-                return
+                return None
             others = [r for r in self.runners.values() if r.cfg.name != m.name]
             idle = sorted((r for r in others if r.in_flight == 0), key=lambda r: r.last_used)
             if idle:
@@ -217,11 +220,17 @@ class Manager:
                 await asyncio.wait([asyncio.create_task(r.idle.wait()) for r in busy],
                                    return_when=asyncio.FIRST_COMPLETED)
                 continue
-            log.info("loading %s with %d MiB free (need %d): memory held by other processes, "
-                     "llama-server fits what it can on the GPU", m.name, free, need)
-            return
+            if free < self.cfg.fit_target_mb + MIN_GPU_MB:
+                # the compute buffers alone would not fit: llama-server would exit (cudaMalloc out of
+                # memory), where Ollama ran the model on the CPU
+                log.info("loading %s on the CPU only: %d MiB free (need %d), held by other processes",
+                         m.name, free, need)
+            else:
+                log.info("loading %s with %d MiB free (need %d): memory held by other processes, "
+                         "llama-server fits what it can on the GPU", m.name, free, need)
+            return free
 
-    def command(self, m: ModelConfig, port: int) -> list[str]:
+    def command(self, m: ModelConfig, port: int, cpu_only: bool = False) -> list[str]:
         cmd = [self.cfg.llama_server, "--host", "127.0.0.1", "--port", str(port), "-m", str(m.gguf),
                "--alias", m.name, "--no-webui", "--metrics",
                # -lv 4: llama.cpp's own load log (the GPU/CPU layer split) and draft acceptance per request
@@ -230,12 +239,15 @@ class Manager:
             cmd += ["--mmproj", str(m.mmproj)]
         if m.draft:
             cmd += ["--spec-draft-model", str(m.draft)]
-        return cmd + m.args
+        cmd += m.args
+        if cpu_only:                                # last, so it wins over a device in m.args
+            cmd += ["-dev", "none"] + (["-devd", "none"] if m.draft else [])
+        return cmd
 
-    async def _load(self, m: ModelConfig) -> Runner:
+    async def _load(self, m: ModelConfig, cpu_only: bool = False) -> Runner:
         port = self.ports[m.name]
         r = Runner(cfg=m, port=port)
-        cmd = self.command(m, port)
+        cmd = self.command(m, port, cpu_only)
         log.info("loading %s: %s", m.name, " ".join(cmd))
         t0 = time.monotonic()
         r.proc = await asyncio.create_subprocess_exec(
