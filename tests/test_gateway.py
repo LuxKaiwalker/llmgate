@@ -212,6 +212,8 @@ async def test_nearly_full_gpu_runs_the_model_on_the_cpu(gw, caplog):
     assert r.status == 200
     loads = [x.getMessage() for x in caplog.records if x.getMessage().startswith("loading nomic-embed-text")]
     assert any("on the CPU only" in x for x in loads) and loads[-1].endswith("-dev none")
+    st = await (await c.get("/gateway/status")).json()
+    assert [r["cpu_only"] for r in st["runners"]] == [True]
     await c.post("/api/embed", json={"model": "nomic-embed-text", "input": "x", "keep_alive": 0})
     await g.mgr.unload(g.cfg.resolve("nomic-embed-text"))
     caplog.clear()

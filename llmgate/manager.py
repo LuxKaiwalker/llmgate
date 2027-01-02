@@ -52,6 +52,7 @@ class Runner:
     load_seconds: float = 0.0
     idle: asyncio.Event = field(default_factory=asyncio.Event)
     log_task: asyncio.Task | None = None
+    cpu_only: bool = False                    # started without the GPU (too little free VRAM)
     gpu_layers: list[tuple[int, int]] = field(default_factory=list)  # (on the GPU, total) per model loaded
                                                 # (main, then draft), from llama-server's load log
 
@@ -246,13 +247,16 @@ class Manager:
 
     async def _load(self, m: ModelConfig, cpu_only: bool = False) -> Runner:
         port = self.ports[m.name]
-        r = Runner(cfg=m, port=port)
+        r = Runner(cfg=m, port=port, cpu_only=cpu_only)
         cmd = self.command(m, port, cpu_only)
+        env = dict(os.environ, LLAMA_API_KEY=self.api_key)
+        if cpu_only:
+            env["CUDA_VISIBLE_DEVICES"] = ""        # no CUDA context either (about 150 MiB of VRAM)
         log.info("loading %s: %s", m.name, " ".join(cmd))
         t0 = time.monotonic()
         r.proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True, env=dict(os.environ, LLAMA_API_KEY=self.api_key))
+            start_new_session=True, env=env)
         r.log_task = asyncio.create_task(self._pipe_log(r))
         self.runners[m.name] = r
         deadline = t0 + self.cfg.load_timeout
@@ -283,6 +287,10 @@ class Manager:
         """Warn when llama-server's memory fit left layers in system RAM: everything still works, but
         slower (two of 48 layers on the CPU took gemma4 from 80 to 56 tok/s with MTP), and that should
         never be silent. llama-server reports the split itself ("offloaded 47/49 layers to GPU")."""
+        if r.cpu_only:
+            log.warning("%s runs on the CPU only (slower): another process held the GPU's memory at load; "
+                        "it moves to the GPU when it is next loaded with room there", r.cfg.name)
+            return
         split = ", ".join(f"{a} of {b}" for a, b in r.gpu_layers)
         if any(a < b for a, b in r.gpu_layers):
             log.warning("%s is only partly on the GPU (layers on the GPU: %s; the rest runs on the CPU from "
