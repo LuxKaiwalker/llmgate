@@ -68,7 +68,10 @@ file while they run, set `gpu_lock` to that file. The gateway then takes part:
 `quiet_hours = "22:00-07:00"` (local time) keeps batch GPU work for the day:
 
 - when the window opens, the gateway takes the lock (behind whoever holds it then) and keeps it until
-  the window closes, giving it to nobody, so batch jobs that flock it wait until morning;
+  the window closes, giving it to nobody, so batch jobs that flock it wait until morning. The one
+  exception is the owner's job in the GPU queue [gpuq](https://github.com/LuxKaiwalker/gpuq): when
+  gpuq has let an `owner`-class job in and it waits for the lock, the gateway hands the GPU over as it
+  does by day, and takes the lock back once that job ends;
 - requests to the gateway keep working all night, so interactive chat and embeddings are unaffected;
 - clients mark batch requests with the header `X-LLMgate-Class: batch`; during the window those get
   503 with `Retry-After` set to the seconds until it closes.
@@ -110,7 +113,7 @@ On the machine it runs as a systemd service, with Ollama kept on another port as
 
 ## Status
 
-The gateway and its tests are done (31 tests, against a stand-in llama-server that echoes what it
+The gateway and its tests are done (32 tests, against a stand-in llama-server that echoes what it
 receives). The A/B comparison against Ollama 0.40.3 on the real models (`bench/ab.py`: real client
 requests replayed greedily on both sides) ran on 1 January 2027, on an RTX 2080 Ti next to a
 desktop session:

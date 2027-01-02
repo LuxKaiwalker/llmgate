@@ -195,3 +195,44 @@ async def test_quiet_hours_refuse_batch_requests(qgw):
     assert (await c.post("/api/embed", json={"model": "nomic-embed-text", "input": "x"})).status == 200
     clock["m"] = 8 * 60.0
     assert (await c.post("/api/chat", json=CHAT, headers=batch)).status == 200
+
+
+async def test_quiet_hours_give_way_to_the_owners_gpuq_job(qgw, tmp_path, monkeypatch):
+    """At night the gateway keeps the lock from everyone, except a job the GPU queue (gpuq) has let in
+    as the owner's: that one gets it, and the gateway takes it back afterwards."""
+    import json as _json
+    import socket as _socket
+    import threading
+    g, c, lock, clock = qgw
+    sock_path = tmp_path / "gpuq.sock"
+    monkeypatch.setenv("GPUQ_SOCKET", str(sock_path))
+    holders: list[dict] = []
+    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen()
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.recv(1024)
+                conn.sendall((_json.dumps({"holders": holders}) + "\n").encode())
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        clock["m"] = 23 * 60.0
+        await wait_for(lambda: g.mgr.gpu.held)
+        batch = subprocess.Popen(["flock", str(lock), "-c", "true"])
+        await asyncio.sleep(2.0)
+        assert batch.poll() is None                    # an ordinary job still waits
+        batch.kill()
+        batch.wait()
+        owner = subprocess.Popen(["flock", str(lock), "-c", "sleep 1"])
+        holders.append({"id": 7, "name": "mine", "class": "owner", "pid": owner.pid})
+        await asyncio.get_running_loop().run_in_executor(None, owner.wait, 15)
+        assert owner.returncode == 0                   # the owner's job got the GPU at night
+        await wait_for(lambda: g.mgr.gpu.held)         # and the gateway holds it again afterwards
+    finally:
+        srv.close()

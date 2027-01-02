@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
+import pathlib
 import re
 import secrets
 import signal
+import socket
 import time
 from dataclasses import dataclass, field
 
@@ -412,13 +415,17 @@ class Manager:
         once the gateway has held it gpu_lock_min_hold (so two polite jobs do not hand it back and forth
         on every request): new requests queue, the models unload once their requests finish, then the
         gateway waits behind that job for the lock again."""
-        if self.quiet:
-            return                                  # kept all night, given to nobody
+        _, waiters = self.gpu.others()
+        if self.quiet:                              # kept all night, given to nobody but the owner
+            owner = gpuq_owner_waiting(waiters) if waiters else None
+            if owner is None:
+                return
+            if self._yielded.is_set():
+                log.info("quiet hours: giving the GPU to the owner's job %s", owner)
         locked = [r for r in self.runners.values() if self.needs_lock(r.cfg)]
-        if not locked and self._gpu_pending == 0:
+        if not locked and self._gpu_pending == 0 and not self.quiet:
             self.gpu.release("no loaded model needs the GPU")
             return
-        _, waiters = self.gpu.others()
         if not waiters or now - (self.gpu.held_since or now) < self.cfg.gpu_lock_min_hold:
             return
         if self._yielded.is_set():
@@ -437,6 +444,35 @@ class Manager:
             if self.gpu.others()[0]:
                 break
         self._yielded.set()
+
+
+def gpuq_socket() -> pathlib.Path:
+    if p := os.environ.get("GPUQ_SOCKET"):
+        return pathlib.Path(p)
+    return pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "gpuq.sock"
+
+
+def gpuq_owner_waiting(waiters: list[int]) -> str | None:
+    """The owner's job, if the GPU queue (gpuq, github.com/LuxKaiwalker/gpuq) has let one in and it is
+    among the lock's waiters: 'name (#id, pid N)', else None. No gpuq running: None."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(str(gpuq_socket()))
+            s.sendall(b'{"op": "status"}\n')
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        st = json.loads(buf)
+    except (OSError, ValueError):
+        return None
+    for h in st.get("holders", []):
+        if h.get("class") == "owner" and isinstance(h.get("pid"), int) and tree(h["pid"]) & set(waiters):
+            return f"{h.get('name')} (#{h.get('id')}, pid {h['pid']})"
+    return None
 
 
 _OFFLOADED = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
